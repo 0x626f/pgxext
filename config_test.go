@@ -227,6 +227,15 @@ func TestWithMinConns(t *testing.T) {
 	}
 }
 
+func TestWithMinIdleConns(t *testing.T) {
+	cfg := newCfg()
+	got := cfg.WithMinIdleConns(2)
+	assertSamePointer(t, cfg, got)
+	if cfg.MinIdleConns != 2 {
+		t.Errorf("MinConns = %d, want 2", cfg.MinIdleConns)
+	}
+}
+
 func TestWithMaxConnLifetime(t *testing.T) {
 	cfg := newCfg()
 	got := cfg.WithMaxConnLifetime(time.Hour)

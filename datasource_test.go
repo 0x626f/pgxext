@@ -315,3 +315,17 @@ func TestDataSource_Batch(t *testing.T) {
 		t.Errorf("batch count = %d, want 2", n)
 	}
 }
+
+func TestDataSource_Probe(t *testing.T) {
+	var closed *DataSource
+	if err := closed.Probe(context.Background()); err == nil {
+		t.Fatal("Probe of a nil data source succeeded")
+	}
+	if err := (&DataSource{}).Probe(context.Background()); err == nil {
+		t.Fatal("Probe without a pool succeeded")
+	}
+	ds := integrationDS(t)
+	if err := ds.Probe(nil); err != nil { //nolint:staticcheck // a nil ctx must not panic
+		t.Fatalf("Probe: %v", err)
+	}
+}

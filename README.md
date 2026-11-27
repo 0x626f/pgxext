@@ -54,6 +54,9 @@ cfg, err := pgxext.NewConfig().WithURL("postgres://alice:secret@localhost/mydb?p
 ds, err := pgxext.NewDataSource(ctx, cfg)
 ```
 
+`ds.Probe(ctx)` checks that the database answers (a ping bounded by `ctx`), for
+health endpoints; `ds.Close()` closes the pool.
+
 ### Migrations
 
 ```go

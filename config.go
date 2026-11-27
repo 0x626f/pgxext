@@ -314,6 +314,12 @@ func (config *Config) WithMinConns(n int32) *Config {
 	return config
 }
 
+// WithMinIdleConns sets MinIdleConns.
+func (config *Config) WithMinIdleConns(n int32) *Config {
+	config.MinIdleConns = n
+	return config
+}
+
 // WithMaxConnLifetime sets MaxConnLifetime.
 func (config *Config) WithMaxConnLifetime(d time.Duration) *Config {
 	config.MaxConnLifetime = d

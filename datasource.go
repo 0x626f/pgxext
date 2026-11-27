@@ -2,6 +2,7 @@ package pgxext
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -26,6 +27,19 @@ func NewDataSource(ctx context.Context, config *Config) (ds *DataSource, err err
 	}
 
 	return
+}
+
+// Probe checks that the database answers, within ctx. It is the data source's
+// health check.
+func (ds *DataSource) Probe(ctx context.Context) error {
+	if ds == nil || ds.Pool == nil {
+		return errors.New("pgxext: data source is not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return ds.Pool.Ping(ctx)
 }
 
 // Exec runs a SQL statement.
