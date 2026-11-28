@@ -25,7 +25,7 @@ func TestParseTagReadsOptionsAndEnumLiterals(t *testing.T) {
 	if tag.sqlType != "numeric(78,0)[]" || tag.enum != nil {
 		t.Fatalf("type = %q, enum = %+v; want an array type", tag.sqlType, tag.enum)
 	}
-	if tag.references == nil || tag.references.table != "custody.wallets" || tag.references.column != "id" || tag.references.onDelete != "SET NULL" {
+	if tag.references == nil || tag.references.table != "custody.wallets" || !slices.Equal(tag.references.columns, []string{"id"}) || tag.references.onDelete != "SET NULL" {
 		t.Fatalf("references = %+v", tag.references)
 	}
 }

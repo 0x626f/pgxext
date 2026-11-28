@@ -17,6 +17,9 @@ type tableModel struct {
 	schema  string
 	table   string
 	columns []columnModel
+	// declared are the table constraints of IEntityConstraints, under the
+	// declared column names and without definitions.
+	declared []constraintModel
 }
 
 // columnModel is one column: its db name, type, nullability, default and
@@ -46,23 +49,26 @@ type enumModel struct {
 	labels []string
 }
 
-// reference is the target of a FOREIGN KEY.
+// reference is the target of a FOREIGN KEY: the referenced table and its
+// columns, one for each column of the key.
 type reference struct {
 	table    string
-	column   string
+	columns  []string
 	onDelete string
 	onUpdate string
 }
 
 // constraintModel is a named table constraint. A foreign key also carries
-// its column and target, to render the definition once the referenced table's
+// its columns and target, to render the definition once the referenced table's
 // catalog name is known.
 type constraintModel struct {
 	name string
 	// kind is the pg_constraint contype: p, u, c or f.
 	kind       string
 	definition string
-	column     string
+	columns    []string
+	// check is the expression of a CHECK declared by IEntityConstraints.
+	check      string
 	references *reference
 }
 
@@ -95,7 +101,30 @@ func newTableModel(entity repository.IEntity) (tableModel, error) {
 	if err := model.collectColumns(entityType); err != nil {
 		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
 	}
+	if constrained, ok := entity.(IEntityConstraints); ok {
+		declared, err := model.tableConstraints(constrained.Constraints())
+		if err != nil {
+			return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
+		}
+		model.declared = declared
+	}
+	if err := model.requireDistinctConstraints(); err != nil {
+		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
+	}
 	return model, nil
+}
+
+// requireDistinctConstraints rejects two constraints of the table that get
+// the same name, such as a unique tag and a Unique over the same column.
+func (model tableModel) requireDistinctConstraints() error {
+	seen := map[string]struct{}{}
+	for _, constraint := range model.constraints(namer{}) {
+		if _, taken := seen[constraint.name]; taken {
+			return fmt.Errorf("constraint %q is declared twice", constraint.name)
+		}
+		seen[constraint.name] = struct{}{}
+	}
+	return nil
 }
 
 // name returns the table qualified by its schema, unquoted: the key that
@@ -206,7 +235,8 @@ func (model tableModel) enums() []enumModel {
 
 // constraints returns the table's constraints, named as PostgreSQL names
 // them by default: the primary key over every pk column in field order, then
-// each column's UNIQUE, CHECK and FOREIGN KEY constraints.
+// each column's UNIQUE, CHECK and FOREIGN KEY constraints, then the table
+// constraints of IEntityConstraints in declaration order.
 func (model tableModel) constraints(names namer) []constraintModel {
 	var constraints []constraintModel
 	var primary []string
@@ -241,11 +271,22 @@ func (model tableModel) constraints(names namer) []constraintModel {
 			constraints = append(constraints, constraintModel{
 				name:       constraintName(model.table, column.name, "fkey"),
 				kind:       "f",
-				definition: column.references.definition(names, column.name, names.path(column.references.table)),
-				column:     column.name,
+				definition: column.references.definition(names, []string{column.name}, names.path(column.references.table)),
+				columns:    []string{column.name},
 				references: column.references,
 			})
 		}
+	}
+	for _, constraint := range model.declared {
+		switch constraint.kind {
+		case "u":
+			constraint.definition = "UNIQUE (" + names.list(constraint.columns) + ")"
+		case "c":
+			constraint.definition = "CHECK (" + constraint.check + ")"
+		case "f":
+			constraint.definition = constraint.references.definition(names, constraint.columns, names.path(constraint.references.table))
+		}
+		constraints = append(constraints, constraint)
 	}
 	return constraints
 }
@@ -260,10 +301,10 @@ func constraintName(table, column, suffix string) string {
 	return name[:min(len(name), maxIdentifier)]
 }
 
-// definition renders the FOREIGN KEY of column with the referenced table
+// definition renders the FOREIGN KEY of columns with the referenced table
 // written as table, in the form pg_get_constraintdef returns.
-func (target reference) definition(names namer, column, table string) string {
-	definition := "FOREIGN KEY (" + names.quote(column) + ") REFERENCES " + table + "(" + names.quote(target.column) + ")"
+func (target reference) definition(names namer, columns []string, table string) string {
+	definition := "FOREIGN KEY (" + names.list(columns) + ") REFERENCES " + table + "(" + names.list(target.columns) + ")"
 	if target.onUpdate != "" && target.onUpdate != "NO ACTION" {
 		definition += " ON UPDATE " + target.onUpdate
 	}

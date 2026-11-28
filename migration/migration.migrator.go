@@ -532,7 +532,7 @@ func (sync *synchronizer) release(ctx context.Context, models []tableModel) erro
 		desired := model.constraints(sync.names)
 		viewed := current.constraints(sync.names)
 		for index := range desired {
-			desired[index].definition, desired[index].column = viewed[index].definition, viewed[index].column
+			desired[index].definition, desired[index].columns = viewed[index].definition, viewed[index].columns
 		}
 		normalized, err := sync.normalizeConstraints(ctx, current, desired, false)
 		if err != nil {
@@ -592,11 +592,23 @@ func (model tableModel) currentView(live []liveColumn) (tableModel, map[string]s
 	view := model
 	view.columns = slices.Clone(model.columns)
 	renames := map[string]string{}
+	current := map[string]string{}
 	for index, column := range view.columns {
 		if column.was != "" && !exists(column.name) && exists(column.was) {
 			renames[column.was] = column.name
+			current[column.name] = column.was
 			view.columns[index].name = column.was
 		}
+	}
+	view.declared = slices.Clone(model.declared)
+	for index, constraint := range view.declared {
+		columns := slices.Clone(constraint.columns)
+		for position, name := range columns {
+			if previous, renamed := current[name]; renamed {
+				columns[position] = previous
+			}
+		}
+		view.declared[index].columns = columns
 	}
 	return view, renames
 }
@@ -898,9 +910,9 @@ func (sync *synchronizer) normalizeConstraints(ctx context.Context, model tableM
 		case err != nil:
 			return nil, err
 		case !exists && strict:
-			return nil, fmt.Errorf("migration: %s.%s references %s, which does not exist", model.name(), constraint.column, constraint.references.table)
+			return nil, fmt.Errorf("migration: %s(%s) references %s, which does not exist", model.name(), strings.Join(constraint.columns, ", "), constraint.references.table)
 		case exists:
-			normalized[constraint.name] = constraint.references.definition(sync.names, constraint.column, target)
+			normalized[constraint.name] = constraint.references.definition(sync.names, constraint.columns, target)
 		}
 	}
 	if !local {

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Table constraints: an entity may implement `migration.IEntityConstraints`
+  (`Constraints() []migration.Constraint`, on the value receiver) to declare
+  constraints the `migrate` tag cannot express: `migration.Unique(columns...)`
+  over several columns, `migration.ForeignKey(columns, table, referenced)` with
+  `OnDelete` and `OnUpdate` for a composite foreign key, and
+  `migration.Check(expression)` for a check over several columns. They take
+  PostgreSQL's default names (`<table>_<columns>_key`, `<table>_<columns>_fkey`,
+  `<table>_check`, `<table>_check1`, …), so a table created by plain SQL with
+  unnamed constraints synchronizes without changes. `Up` adds, replaces and
+  drops them like column constraints.
+
+### Migration
+
+- Before v0.6.0 a composite UNIQUE or FOREIGN KEY added by plain SQL was
+  dropped by every `Up`. Declare such constraints with `IEntityConstraints`.
+
 ## v0.5.0 (2026-11-28)
 
 ### Breaking changes and migration

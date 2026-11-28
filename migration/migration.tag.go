@@ -29,6 +29,8 @@ type columnTag struct {
 var (
 	identifierPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 	referencePattern  = regexp.MustCompile(`^([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\(([a-z_][a-z0-9_]*)\)$`)
+	// referenceTablePattern is a referenced table: name or schema.name.
+	referenceTablePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?$`)
 	// sqlTypePattern is the grammar of a type name, the same as repository's
 	// Cast: precision, varying, time zone and interval fields are the only words
 	// after the name, and modifiers take only digits.
@@ -83,7 +85,7 @@ func parseTag(tag string) (columnTag, error) {
 			if match == nil {
 				return columnTag{}, fmt.Errorf("%w: references %q is not <table>(<column>)", ErrInvalidTag, value)
 			}
-			parsed.references = &reference{table: match[1], column: match[2]}
+			parsed.references = &reference{table: match[1], columns: []string{match[2]}}
 		case "on_delete", "on_update":
 			action := strings.ToUpper(strings.Join(strings.Fields(value), " "))
 			if !slices.Contains(referentialAction, action) {

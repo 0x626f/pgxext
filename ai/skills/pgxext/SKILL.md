@@ -240,6 +240,15 @@ err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advi
   data loss is acceptable.
 - Pass every entity of a run together; order does not matter. A shared enum
   recreated while a table outside the run uses it fails with `ErrEnumInUse`.
+- Constraints over several columns (composite UNIQUE, composite FOREIGN KEY,
+  a CHECK over several columns) are declared by implementing
+  `migration.IEntityConstraints` on the entity's value receiver:
+  `Constraints() []migration.Constraint` returning `migration.Unique(cols...)`,
+  `migration.ForeignKey(cols, table, referenced).OnDelete(action)` and
+  `migration.Check(expression)`. They take PostgreSQL's default names, so
+  tables created by plain SQL with unnamed constraints synchronize unchanged.
+- **Never add a constraint with plain SQL**: the next `Up` drops every
+  constraint the entity does not declare. Declare it on the entity.
 - Not managed: indexes other than PK/unique, triggers, functions, views. Use
   `functional`, `notification` or plain SQL after `Up`.
 - `migration.WithSQLFile(path)` writes the SQL of each run to a file.

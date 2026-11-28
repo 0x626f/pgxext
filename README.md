@@ -102,6 +102,29 @@ err = migrator.Down(ctx, Session{}, Account{})   // drop the tables and their un
 `references:<table>(<column>)` with `on_delete:` / `on_update:`, `identity`,
 `was:<old column>`, and `soft` (the default) or `force` for type changes.
 
+**Table constraints.** Tag options declare constraints over one column. An
+entity declares a UNIQUE or FOREIGN KEY over several columns, or a CHECK over
+several columns, by implementing `migration.IEntityConstraints` on its value
+receiver:
+
+```go
+func (TaskJob) Constraints() []migration.Constraint {
+    return []migration.Constraint{
+        migration.Unique("tenant", "job_id"),
+        migration.ForeignKey([]string{"tenant", "task_id"}, "tasks", []string{"tenant", "id"}).OnDelete("CASCADE"),
+        migration.Check("(started_at IS NULL) = (worker IS NULL)"),
+    }
+}
+```
+
+They are named as PostgreSQL names unnamed table constraints
+(`task_jobs_tenant_job_id_key`, `task_jobs_tenant_task_id_fkey`,
+`task_jobs_check`, then `task_jobs_check1`, …), so tables created by plain SQL
+with unnamed constraints synchronize without changes. Like column constraints,
+`Up` adds them, replaces them when they change and drops them when the entity
+no longer declares them. An unqualified foreign key table is in the entity's
+schema.
+
 **Type changes.** A change of type, length or precision is detected from the
 normalized type (`varchar(10)` to `varchar(20)`, `numeric(20,4)` to
 `numeric(20,2)`). With `soft`, a lossy change fails with `ErrLossyChange`
@@ -156,6 +179,8 @@ passed in any order; a foreign key from a table outside the run makes it fail.
 Indexes
 other than the primary key and unique constraints, triggers, functions and
 views are not managed: create them with the `functional` package or plain SQL.
+A constraint added by plain SQL is dropped by the next `Up`; declare it on the
+entity instead.
 
 ### Repository
 
@@ -556,6 +581,7 @@ github.com/0x626f/pgxext
 │   └── functional.view.go  # View, NewView
 ├── migration/
 │   ├── migration.catalog.go  # catalog reads: columns, constraints, enums
+│   ├── migration.constraint.go  # IEntityConstraints, Constraint, Unique, ForeignKey, Check
 │   ├── migration.conversion.go  # lossy type change classification
 │   ├── migration.inference.go  # Go type → SQL type and nullability
 │   ├── migration.migrator.go  # Migrator, NewMigrator, WithSQLFile, Up, Down, PlanUp, PlanDown
