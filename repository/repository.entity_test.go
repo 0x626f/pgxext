@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 )
@@ -154,5 +155,30 @@ func TestEntityPropertiesDoNotTurnEmptyStatementsIntoWrites(t *testing.T) {
 				t.Fatalf("Build = %q, want an error for an empty statement", sql)
 			}
 		})
+	}
+}
+
+func TestEntityPropertiesMarshalLowerCamelJSON(t *testing.T) {
+	type record struct {
+		PrimaryKeySequenceEntityProperty[account]
+		CreatedAtEntityProperty[account]
+		UpdatedAtEntityProperty[account]
+	}
+	raw, err := json.Marshal(record{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err = json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"id", "createdAt", "updatedAt"} {
+		if _, ok := keys[key]; !ok || len(keys) != 3 {
+			t.Fatalf("marshalled keys = %v, want id, createdAt and updatedAt", keys)
+		}
+	}
+	uuid, err := json.Marshal(PrimaryKeyUUIDEntityProperty[account]{})
+	if err != nil || string(uuid) != `{"id":null}` {
+		t.Fatalf("uuid property = %s, %v", uuid, err)
 	}
 }

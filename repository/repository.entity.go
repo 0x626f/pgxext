@@ -76,7 +76,7 @@ const (
 // The property keeps it immutable: updates drop a Set of created_at. Other
 // statements are unchanged.
 type CreatedAtEntityProperty[T IEntity] struct {
-	CreatedAt time.Time `db:"created_at" migrate:"default:now()"`
+	CreatedAt time.Time `db:"created_at" json:"createdAt" migrate:"default:now()"`
 }
 
 func (CreatedAtEntityProperty[T]) OnSelect(*SelectQuery[T]) error { return nil }
@@ -95,7 +95,7 @@ func (CreatedAtEntityProperty[T]) OnDelete(*DeleteQuery[T]) error { return nil }
 // unchanged. The update of an upsert (OnConflict, UpdateOnConflict) is not an
 // UpdateQuery: assign it there when it should change.
 type UpdatedAtEntityProperty[T IEntity] struct {
-	UpdatedAt time.Time `db:"updated_at" migrate:"default:now()"`
+	UpdatedAt time.Time `db:"updated_at" json:"updatedAt" migrate:"default:now()"`
 }
 
 func (UpdatedAtEntityProperty[T]) OnSelect(*SelectQuery[T]) error { return nil }
@@ -113,7 +113,7 @@ func (UpdatedAtEntityProperty[T]) OnDelete(*DeleteQuery[T]) error { return nil }
 // DEFAULT gen_random_uuid(), for the entity type T. The property keeps it
 // immutable: updates drop a Set of id. Other statements are unchanged.
 type PrimaryKeyUUIDEntityProperty[T IEntity] struct {
-	ID pgtype.UUID `db:"id" migrate:"pk;default:gen_random_uuid()"`
+	ID pgtype.UUID `db:"id" json:"id" migrate:"pk;default:gen_random_uuid()"`
 }
 
 func (PrimaryKeyUUIDEntityProperty[T]) OnSelect(*SelectQuery[T]) error { return nil }
@@ -131,7 +131,7 @@ func (PrimaryKeyUUIDEntityProperty[T]) OnDelete(*DeleteQuery[T]) error { return 
 // the entity type T. The property keeps it immutable: updates drop a Set of
 // id. Other statements are unchanged.
 type PrimaryKeySequenceEntityProperty[T IEntity] struct {
-	ID int64 `db:"id" migrate:"pk;identity"`
+	ID int64 `db:"id" json:"id" migrate:"pk;identity"`
 }
 
 func (PrimaryKeySequenceEntityProperty[T]) OnSelect(*SelectQuery[T]) error { return nil }

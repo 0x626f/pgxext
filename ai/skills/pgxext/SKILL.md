@@ -147,7 +147,8 @@ statement. Typical uses: tenant scoping, soft delete filters, immutable
 columns.
 
 The four entity properties carry fixed **update** logic; their select, insert
-and delete hooks do nothing:
+and delete hooks do nothing. Their fields marshal to JSON as `id`, `createdAt`
+and `updatedAt`:
 
 | Property | Column | Update hook |
 | --- | --- | --- |

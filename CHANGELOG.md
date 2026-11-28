@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.1 (2026-11-29)
+
+### Changed
+
+- The entity properties marshal to lower camel JSON: `id`
+  (`PrimaryKeyUUIDEntityProperty`, `PrimaryKeySequenceEntityProperty`),
+  `createdAt` and `updatedAt`, so an entity that embeds them keeps API-style
+  JSON keys. Before, the keys were the Go field names.
+
 ## v0.6.0 (2026-11-28)
 
 ### Added
