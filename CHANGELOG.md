@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (proposed v0.5.0)
+## v0.5.0 (2026-11-28)
 
 ### Breaking changes and migration
 
