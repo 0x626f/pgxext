@@ -5,8 +5,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/0x626f/pgxext"
 	"github.com/jackc/pgx/v5"
 )
+
+// Every execution method (Execute, First, One, Exists, Count) takes an
+// optional transaction: without one the statement runs on the repository's
+// DataSource, with one it runs on that transaction. Building a statement never
+// depends on the transaction.
 
 // ── SelectQuery ───────────────────────────────────────────────────────────────
 
@@ -21,25 +27,26 @@ type SelectQuery[T any] struct {
 	limit   uint
 }
 
-// With adds a CTE.
-func (query *SelectQuery[T]) With(name, sql string) *SelectQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql})
+// With adds a CTE. Arguments bind to "?" placeholders in sql as in Raw; a CTE
+// without arguments is written verbatim.
+func (query *SelectQuery[T]) With(name, sql string, args ...any) *SelectQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args})
 	return query
 }
 
-// WithRecursive adds a recursive CTE.
-func (query *SelectQuery[T]) WithRecursive(name, sql string) *SelectQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, recursive: true})
+// WithRecursive adds a recursive CTE. Arguments bind as in With.
+func (query *SelectQuery[T]) WithRecursive(name, sql string, args ...any) *SelectQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args, recursive: true})
 	return query
 }
 
-// Where adds an AND condition.
+// Where adds an AND condition. A value may be an Expression.
 func (query *SelectQuery[T]) Where(prop Property, op Operator, values ...any) *SelectQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values})
 	return query
 }
 
-// OrWhere adds an OR condition.
+// OrWhere adds an OR condition. A value may be an Expression.
 func (query *SelectQuery[T]) OrWhere(prop Property, op Operator, values ...any) *SelectQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values, or: true})
 	return query
@@ -116,9 +123,8 @@ func (query *SelectQuery[T]) buildSelectSQL(limit uint) (string, []any, error) {
 		return "", nil, err
 	}
 
-	if cte := buildCTESQL(query.ctes); cte != "" {
-		sb.WriteString(cte)
-		sb.WriteByte(' ')
+	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+		return "", nil, err
 	}
 
 	cols := query.repo.properties
@@ -153,30 +159,41 @@ func (query *SelectQuery[T]) validate() error {
 	return query.repo.validateProperties(whereProperties(query.wheres))
 }
 
-// Execute runs the SELECT query.
-func (query *SelectQuery[T]) Execute(ctx context.Context) ([]*T, error) {
-	sql, args, err := query.buildSelectSQL(query.limit)
+// Build returns the SELECT SQL and its arguments.
+func (query *SelectQuery[T]) Build() (string, []any, error) {
+	return query.buildSelectSQL(query.limit)
+}
+
+func (query *SelectQuery[T]) dataSource() *pgxext.DataSource {
+	return query.repo.DataSource
+}
+
+// collect runs a SELECT built with limit and scans every row into T.
+func (query *SelectQuery[T]) collect(ctx context.Context, limit uint, tx []pgx.Tx) ([]*T, error) {
+	sql, args, err := query.buildSelectSQL(limit)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := query.repo.DataSource.Query(ctx, sql, args...)
+	session, err := newSession(query.repo.DataSource, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := session.query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[T])
 }
 
-// First returns the first matching row.
-func (query *SelectQuery[T]) First(ctx context.Context) (*T, error) {
-	sql, args, err := query.buildSelectSQL(1)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := query.repo.DataSource.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	results, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[T])
+// Execute runs the SELECT query.
+func (query *SelectQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) ([]*T, error) {
+	return query.collect(ctx, query.limit, tx)
+}
+
+// First returns the first matching row, or nil without an error when no row
+// matches.
+func (query *SelectQuery[T]) First(ctx context.Context, tx ...pgx.Tx) (*T, error) {
+	results, err := query.collect(ctx, 1, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -186,8 +203,22 @@ func (query *SelectQuery[T]) First(ctx context.Context) (*T, error) {
 	return results[0], nil
 }
 
+// One returns the only matching row. It returns ErrNotFound when no row
+// matches and ErrMultipleRows when more than one does.
+func (query *SelectQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) {
+	limit := uint(2)
+	if query.limit == 1 {
+		limit = 1
+	}
+	results, err := query.collect(ctx, limit, tx)
+	if err != nil {
+		return nil, err
+	}
+	return only(results)
+}
+
 // Exists reports whether any row matches.
-func (query *SelectQuery[T]) Exists(ctx context.Context) (bool, error) {
+func (query *SelectQuery[T]) Exists(ctx context.Context, tx ...pgx.Tx) (bool, error) {
 	var args []any
 	var sb strings.Builder
 
@@ -195,9 +226,8 @@ func (query *SelectQuery[T]) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	if cte := buildCTESQL(query.ctes); cte != "" {
-		sb.WriteString(cte)
-		sb.WriteByte(' ')
+	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+		return false, err
 	}
 	sb.WriteString("SELECT EXISTS(SELECT 1")
 	if err := query.buildFrom(&sb, &args); err != nil {
@@ -205,19 +235,15 @@ func (query *SelectQuery[T]) Exists(ctx context.Context) (bool, error) {
 	}
 	sb.WriteString(")")
 
-	row, err := query.repo.DataSource.QueryRow(ctx, sb.String(), args...)
-	if err != nil {
-		return false, err
-	}
 	var exists bool
-	if err := row.Scan(&exists); err != nil {
+	if err := query.scanRow(ctx, tx, sb.String(), args, &exists); err != nil {
 		return false, err
 	}
 	return exists, nil
 }
 
 // Count returns the number of matching rows.
-func (query *SelectQuery[T]) Count(ctx context.Context) (int64, error) {
+func (query *SelectQuery[T]) Count(ctx context.Context, tx ...pgx.Tx) (int64, error) {
 	var args []any
 	var sb strings.Builder
 
@@ -225,24 +251,32 @@ func (query *SelectQuery[T]) Count(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 
-	if cte := buildCTESQL(query.ctes); cte != "" {
-		sb.WriteString(cte)
-		sb.WriteByte(' ')
+	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+		return 0, err
 	}
 	sb.WriteString("SELECT COUNT(*)")
 	if err := query.buildFrom(&sb, &args); err != nil {
 		return 0, err
 	}
 
-	row, err := query.repo.DataSource.QueryRow(ctx, sb.String(), args...)
-	if err != nil {
-		return 0, err
-	}
 	var count int64
-	if err := row.Scan(&count); err != nil {
+	if err := query.scanRow(ctx, tx, sb.String(), args, &count); err != nil {
 		return 0, err
 	}
 	return count, nil
+}
+
+// scanRow runs sql and scans its single row into destination.
+func (query *SelectQuery[T]) scanRow(ctx context.Context, tx []pgx.Tx, sql string, args []any, destination any) error {
+	session, err := newSession(query.repo.DataSource, tx)
+	if err != nil {
+		return err
+	}
+	row, err := session.queryRow(ctx, sql, args...)
+	if err != nil {
+		return err
+	}
+	return row.Scan(destination)
 }
 
 // ── InsertQuery ───────────────────────────────────────────────────────────────
@@ -255,7 +289,7 @@ type InsertQuery[T any] struct {
 	updateOnConflict []Property
 }
 
-// Set adds a column value.
+// Set adds a column value. The value may be an Expression.
 func (query *InsertQuery[T]) Set(prop Property, value any) *InsertQuery[T] {
 	query.sets = append(query.sets, SetClause{property: prop, value: value})
 	return query
@@ -268,33 +302,41 @@ func (query *InsertQuery[T]) UpdateOnConflict(conflictCols []Property, updateCol
 	return query
 }
 
-// Execute runs the INSERT query.
-func (query *InsertQuery[T]) Execute(ctx context.Context) (int64, error) {
+// Build returns the INSERT SQL and its arguments.
+func (query *InsertQuery[T]) Build() (string, []any, error) {
 	if len(query.sets) == 0 {
-		return 0, fmt.Errorf("repository: no columns to insert for table %q", query.repo.table)
+		return "", nil, fmt.Errorf("repository: no columns to insert for table %q", query.repo.table)
 	}
 
 	setProps := make([]Property, len(query.sets))
+	setValues := make([]any, len(query.sets))
 	for i, s := range query.sets {
 		setProps[i] = s.property
+		setValues[i] = s.value
 	}
 	if err := query.repo.validateProperties(setProps); err != nil {
-		return 0, err
+		return "", nil, err
+	}
+	if err := query.repo.validateProperties(expressionProperties(setValues...)); err != nil {
+		return "", nil, err
 	}
 	if err := query.repo.validateProperties(query.conflictCols); err != nil {
-		return 0, err
+		return "", nil, err
 	}
 	if err := query.repo.validateProperties(query.updateOnConflict); err != nil {
-		return 0, err
+		return "", nil, err
 	}
 
+	var args []any
 	cols := make([]string, len(query.sets))
 	placeholders := make([]string, len(query.sets))
-	args := make([]any, len(query.sets))
 	for i, s := range query.sets {
 		cols[i] = s.property
-		args[i] = s.value
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		placeholder, err := bind(s.value, &args)
+		if err != nil {
+			return "", nil, err
+		}
+		placeholders[i] = placeholder
 	}
 
 	var sb strings.Builder
@@ -315,11 +357,17 @@ func (query *InsertQuery[T]) Execute(ctx context.Context) (int64, error) {
 		)
 	}
 
-	tag, err := query.repo.DataSource.Exec(ctx, sb.String(), args...)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return sb.String(), args, nil
+}
+
+func (query *InsertQuery[T]) dataSource() *pgxext.DataSource {
+	return query.repo.DataSource
+}
+
+// Execute runs the INSERT query and returns the number of inserted or updated
+// rows.
+func (query *InsertQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, error) {
+	return execute(ctx, query, tx)
 }
 
 // ── UpdateQuery ───────────────────────────────────────────────────────────────
@@ -332,78 +380,90 @@ type UpdateQuery[T any] struct {
 	wheres []WhereClause
 }
 
-// With adds a CTE.
-func (query *UpdateQuery[T]) With(name, sql string) *UpdateQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql})
+// With adds a CTE. Arguments bind as in SelectQuery.With.
+func (query *UpdateQuery[T]) With(name, sql string, args ...any) *UpdateQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args})
 	return query
 }
 
-// WithRecursive adds a recursive CTE.
-func (query *UpdateQuery[T]) WithRecursive(name, sql string) *UpdateQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, recursive: true})
+// WithRecursive adds a recursive CTE. Arguments bind as in SelectQuery.With.
+func (query *UpdateQuery[T]) WithRecursive(name, sql string, args ...any) *UpdateQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args, recursive: true})
 	return query
 }
 
-// Set adds an assignment.
+// Set adds an assignment. The value may be an Expression.
 func (query *UpdateQuery[T]) Set(prop Property, value any) *UpdateQuery[T] {
 	query.sets = append(query.sets, SetClause{property: prop, value: value})
 	return query
 }
 
-// Where adds an AND condition.
+// Where adds an AND condition. A value may be an Expression.
 func (query *UpdateQuery[T]) Where(prop Property, op Operator, values ...any) *UpdateQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values})
 	return query
 }
 
-// OrWhere adds an OR condition.
+// OrWhere adds an OR condition. A value may be an Expression.
 func (query *UpdateQuery[T]) OrWhere(prop Property, op Operator, values ...any) *UpdateQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values, or: true})
 	return query
 }
 
-// Execute runs the UPDATE query.
-func (query *UpdateQuery[T]) Execute(ctx context.Context) (int64, error) {
+// Build returns the UPDATE SQL and its arguments.
+func (query *UpdateQuery[T]) Build() (string, []any, error) {
 	if len(query.sets) == 0 {
-		return 0, fmt.Errorf("repository: no SET clauses for UPDATE on table %q", query.repo.table)
+		return "", nil, fmt.Errorf("repository: no SET clauses for UPDATE on table %q", query.repo.table)
 	}
 
 	setProps := make([]Property, len(query.sets))
+	setValues := make([]any, len(query.sets))
 	for i, s := range query.sets {
 		setProps[i] = s.property
+		setValues[i] = s.value
 	}
 	if err := query.repo.validateProperties(setProps); err != nil {
-		return 0, err
+		return "", nil, err
+	}
+	if err := query.repo.validateProperties(expressionProperties(setValues...)); err != nil {
+		return "", nil, err
 	}
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
-		return 0, err
+		return "", nil, err
 	}
 
 	var args []any
-	setClauses := make([]string, 0, len(query.sets))
-	for _, s := range query.sets {
-		args = append(args, s.value)
-		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", s.property, len(args)))
+	var sb strings.Builder
+	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+		return "", nil, err
 	}
 
-	var sb strings.Builder
-	if cte := buildCTESQL(query.ctes); cte != "" {
-		sb.WriteString(cte)
-		sb.WriteByte(' ')
+	setClauses := make([]string, 0, len(query.sets))
+	for _, s := range query.sets {
+		placeholder, err := bind(s.value, &args)
+		if err != nil {
+			return "", nil, err
+		}
+		setClauses = append(setClauses, s.property+" = "+placeholder)
 	}
 	fmt.Fprintf(&sb, "UPDATE %s SET %s", query.repo.table, strings.Join(setClauses, ", "))
 
 	if clause, err := buildWhereSQL(query.wheres, &args); err != nil {
-		return 0, err
+		return "", nil, err
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
 
-	tag, err := query.repo.DataSource.Exec(ctx, sb.String(), args...)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return sb.String(), args, nil
+}
+
+func (query *UpdateQuery[T]) dataSource() *pgxext.DataSource {
+	return query.repo.DataSource
+}
+
+// Execute runs the UPDATE query and returns the number of updated rows.
+func (query *UpdateQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, error) {
+	return execute(ctx, query, tx)
 }
 
 // ── DeleteQuery ───────────────────────────────────────────────────────────────
@@ -415,79 +475,117 @@ type DeleteQuery[T any] struct {
 	wheres []WhereClause
 }
 
-// With adds a CTE.
-func (query *DeleteQuery[T]) With(name, sql string) *DeleteQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql})
+// With adds a CTE. Arguments bind as in SelectQuery.With.
+func (query *DeleteQuery[T]) With(name, sql string, args ...any) *DeleteQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args})
 	return query
 }
 
-// WithRecursive adds a recursive CTE.
-func (query *DeleteQuery[T]) WithRecursive(name, sql string) *DeleteQuery[T] {
-	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, recursive: true})
+// WithRecursive adds a recursive CTE. Arguments bind as in SelectQuery.With.
+func (query *DeleteQuery[T]) WithRecursive(name, sql string, args ...any) *DeleteQuery[T] {
+	query.ctes = append(query.ctes, CTEClause{name: name, query: sql, args: args, recursive: true})
 	return query
 }
 
-// Where adds an AND condition.
+// Where adds an AND condition. A value may be an Expression.
 func (query *DeleteQuery[T]) Where(prop Property, op Operator, values ...any) *DeleteQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values})
 	return query
 }
 
-// OrWhere adds an OR condition.
+// OrWhere adds an OR condition. A value may be an Expression.
 func (query *DeleteQuery[T]) OrWhere(prop Property, op Operator, values ...any) *DeleteQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values, or: true})
 	return query
 }
 
-// Execute runs the DELETE query.
-func (query *DeleteQuery[T]) Execute(ctx context.Context) (int64, error) {
+// Build returns the DELETE SQL and its arguments.
+func (query *DeleteQuery[T]) Build() (string, []any, error) {
 	var args []any
 	var sb strings.Builder
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
-		return 0, err
+		return "", nil, err
 	}
-	if cte := buildCTESQL(query.ctes); cte != "" {
-		sb.WriteString(cte)
-		sb.WriteByte(' ')
+	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+		return "", nil, err
 	}
 	fmt.Fprintf(&sb, "DELETE FROM %s", query.repo.table)
 
 	if clause, err := buildWhereSQL(query.wheres, &args); err != nil {
-		return 0, err
+		return "", nil, err
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
 
-	tag, err := query.repo.DataSource.Exec(ctx, sb.String(), args...)
+	return sb.String(), args, nil
+}
+
+func (query *DeleteQuery[T]) dataSource() *pgxext.DataSource {
+	return query.repo.DataSource
+}
+
+// Execute runs the DELETE query and returns the number of deleted rows.
+func (query *DeleteQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, error) {
+	return execute(ctx, query, tx)
+}
+
+// ── SQL helpers ───────────────────────────────────────────────────────────────
+
+// execute runs a statement that returns no rows and reports the rows affected.
+func execute(ctx context.Context, statement Statement, tx []pgx.Tx) (int64, error) {
+	sql, args, err := statement.Build()
+	if err != nil {
+		return 0, err
+	}
+	session, err := newSession(statement.dataSource(), tx)
+	if err != nil {
+		return 0, err
+	}
+	tag, err := session.exec(ctx, sql, args...)
 	if err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
 }
 
-// ── SQL helpers ───────────────────────────────────────────────────────────────
+// writeCTESQL writes the WITH clause followed by a space, when there are CTEs.
+func writeCTESQL(sb *strings.Builder, ctes []CTEClause, args *[]any) error {
+	cte, err := buildCTESQL(ctes, args)
+	if err != nil {
+		return err
+	}
+	if cte != "" {
+		sb.WriteString(cte)
+		sb.WriteByte(' ')
+	}
+	return nil
+}
 
-// buildCTESQL builds WITH SQL.
-func buildCTESQL(ctes []CTEClause) string {
+// buildCTESQL builds WITH SQL. A CTE with arguments binds them to its "?"
+// placeholders; one without is written verbatim.
+func buildCTESQL(ctes []CTEClause, args *[]any) (string, error) {
 	if len(ctes) == 0 {
-		return ""
+		return "", nil
 	}
 	recursive := false
-	for _, c := range ctes {
-		if c.recursive {
-			recursive = true
-			break
-		}
-	}
 	parts := make([]string, len(ctes))
 	for i, c := range ctes {
-		parts[i] = c.name + " AS (" + c.query + ")"
+		recursive = recursive || c.recursive
+		query := c.query
+		if len(c.args) > 0 {
+			rendered, err := Raw(c.query, c.args...).render(args)
+			if err != nil {
+				return "", err
+			}
+			query = rendered
+		}
+		parts[i] = c.name + " AS (" + query + ")"
 	}
 	keyword := "WITH "
 	if recursive {
 		keyword = "WITH RECURSIVE "
 	}
-	return keyword + strings.Join(parts, ", ")
+	return keyword + strings.Join(parts, ", "), nil
 }
 
 // buildWhereSQL builds WHERE SQL.
@@ -546,8 +644,11 @@ func whereClauseSQL(w WhereClause, args *[]any) (string, error) {
 		}
 		ph := make([]string, len(w.values))
 		for i, v := range w.values {
-			*args = append(*args, v)
-			ph[i] = fmt.Sprintf("$%d", len(*args))
+			placeholder, err := bind(v, args)
+			if err != nil {
+				return "", err
+			}
+			ph[i] = placeholder
 		}
 		return fmt.Sprintf("%s %s (%s)", w.property, w.op, strings.Join(ph, ", ")), nil
 
@@ -555,15 +656,19 @@ func whereClauseSQL(w WhereClause, args *[]any) (string, error) {
 		if len(w.values) == 0 {
 			return "", fmt.Errorf("repository: missing value for WHERE %q %s", w.property, w.op)
 		}
-		*args = append(*args, w.values[0])
-		return fmt.Sprintf("%s %s $%d", w.property, w.op, len(*args)), nil
+		placeholder, err := bind(w.values[0], args)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s %s %s", w.property, w.op, placeholder), nil
 	}
 }
 
 func whereProperties(wheres []WhereClause) []Property {
-	props := make([]Property, len(wheres))
-	for i, w := range wheres {
-		props[i] = w.property
+	props := make([]Property, 0, len(wheres))
+	for _, w := range wheres {
+		props = append(props, w.property)
+		props = append(props, expressionProperties(w.values...)...)
 	}
 	return props
 }

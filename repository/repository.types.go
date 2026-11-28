@@ -1,6 +1,27 @@
 // Package repository provides a generic PostgreSQL query builder.
 package repository
 
+import "errors"
+
+var (
+	// ErrNotFound is returned by One and CollectOne when no row matches.
+	ErrNotFound = errors.New("repository: not found")
+	// ErrMultipleRows is returned by One and CollectOne when more than one row matches.
+	ErrMultipleRows = errors.New("repository: multiple rows")
+	// ErrNilDataSource is returned when a statement without a transaction runs
+	// on a repository created without a DataSource.
+	ErrNilDataSource = errors.New("repository: nil data source")
+	// ErrNilTransaction is returned when the transaction passed to an
+	// execution method is nil.
+	ErrNilTransaction = errors.New("repository: nil transaction")
+	// ErrMultipleTransactions is returned when more than one transaction is
+	// passed to an execution method.
+	ErrMultipleTransactions = errors.New("repository: more than one transaction")
+	// ErrInvalidExpression is returned for an Expression whose placeholders do
+	// not match its arguments, or whose type or property is not an identifier.
+	ErrInvalidExpression = errors.New("repository: invalid expression")
+)
+
 // ── Operator ─────────────────────────────────────────────────────────────────
 
 // Operator is a SQL comparison operator.
@@ -11,8 +32,8 @@ const (
 	NotEquals                      // !=
 	Less                           // <
 	LessOrEqual                    // <=
-	Greeter                        // >
-	GreeterOrEqual                 // >=
+	Greater                        // >
+	GreaterOrEqual                 // >=
 	Like                           // LIKE
 	ILike                          // ILIKE
 	In                             // IN
@@ -27,14 +48,25 @@ const (
 	NotSimilarTo                   // NOT SIMILAR TO
 )
 
+const (
+	// Deprecated: use Greater.
+	//
+	//go:fix inline
+	Greeter = Greater
+	// Deprecated: use GreaterOrEqual.
+	//
+	//go:fix inline
+	GreeterOrEqual = GreaterOrEqual
+)
+
 // operatorStrings maps operators to SQL.
 var operatorStrings = [...]string{
 	Equals:         "=",
 	NotEquals:      "!=",
 	Less:           "<",
 	LessOrEqual:    "<=",
-	Greeter:        ">",
-	GreeterOrEqual: ">=",
+	Greater:        ">",
+	GreaterOrEqual: ">=",
 	Like:           "LIKE",
 	ILike:          "ILIKE",
 	In:             "IN",
@@ -136,5 +168,6 @@ type SetClause struct {
 type CTEClause struct {
 	name      string
 	query     string
+	args      []any
 	recursive bool
 }

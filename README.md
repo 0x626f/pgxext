@@ -24,7 +24,7 @@
 - **Config** — fluent builder for connection settings, TLS, pool parameters, and runtime params.
 - **DataSource** — a `*pgxpool.Pool` wrapper exposing `Query`, `Exec`, `QueryRow`, transactions, and batch operations.
 - **Migration** — transactional SQL migration runner backed by a `migrations` table.
-- **Repository** — generic, type-safe query builder (SELECT / INSERT / UPDATE / DELETE) with JOIN and COUNT support.
+- **Repository** — generic, type-safe query builder (SELECT / INSERT / UPDATE / DELETE) with JOIN and COUNT support, SQL expressions and per-call transactions.
 - **Notification** — trigger builder and LISTEN consumer for JSON PostgreSQL notifications.
 - **Functional** — builders for PostgreSQL views, materialized views, and functions.
 - **TimescaleDB** — safe hypertable, frame/gapfill, continuous-aggregate, policy, and metadata primitives.
@@ -149,6 +149,51 @@ rows, err := repo.Select().
     Join("orders", "users.id", repository.Equals, "orders.user_id").
     Where("orders.status", repository.Equals, "paid").
     Execute(ctx)
+```
+
+**Transactions**
+
+A repository is bound to its `DataSource`; a transaction is chosen only when a
+statement runs. Every execution method (`Execute`, `First`, `One`, `Exists`,
+`Count`, `Collect`, `CollectOne`) takes an optional `pgx.Tx`:
+
+```go
+tx, err := ds.NewTransaction(ctx)
+// …
+_, err = repo.Insert().Set("name", "Alice").Execute(ctx, tx) // runs on tx
+n, err := repo.Select().Count(ctx)                           // runs on ds
+```
+
+A `nil` transaction (`ErrNilTransaction`) or more than one
+(`ErrMultipleTransactions`) is an error, so a statement never silently runs
+outside the transaction the caller meant.
+
+**Expressions**
+
+`Raw`, `Cast`, `Any` and `Excluded` build SQL fragments with their own
+arguments. They are accepted wherever a value is (`Where`, `Set`) and their
+`?` placeholders are renumbered to `$n` when the statement is built (`??`
+writes a literal `?`). CTEs bind arguments the same way.
+
+```go
+repo.Update().
+    Set("updated_at", repository.Raw("NOW()")).
+    Set("score", repository.Raw("COALESCE(score, 0) + ?", 1)).
+    Where("id", repository.Equals, repository.Any(ids, "int[]")). // id = ANY($n::int[])
+    Execute(ctx)
+```
+
+**One, Build and Collect**
+
+`One` returns `ErrNotFound` or `ErrMultipleRows` unless exactly one row
+matches (`First` still returns `nil, nil` for no rows). `Build` returns a
+statement's SQL and arguments without running it, for a `pgx.Batch` or
+hand-written SQL. `Collect[R]` and `CollectOne[R]` run a statement into a
+type other than the repository's entity.
+
+```go
+sql, args, err := repo.Delete().Where("id", repository.Equals, 42).Build()
+summaries, err := repository.Collect[UserSummary](ctx, repo.Select().Where("active", repository.Equals, true), tx)
 ```
 
 ### Notifications
@@ -302,9 +347,11 @@ github.com/0x626f/pgxext
 │   ├── notification.trigger.go  # Notification, NewNotification
 │   └── notification.types.go  # Operation, PayloadProperty, Payload, Event
 ├── repository/
+│   ├── repository.execution.go  # Statement, Collect, CollectOne, transaction selection
+│   ├── repository.expression.go  # Expression, Raw, Excluded, Cast, Any
 │   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery
 │   ├── repository.repository.go  # Property, Repository, NewRepository
-│   └── repository.types.go  # Operator, JoinType, SortOption, WhereClause, …
+│   └── repository.types.go  # Operator, JoinType, SortOption, WhereClause, errors, …
 ├── timescaledb/
 │   ├── timescaledb.bucket.go  # time_bucket rendering
 │   ├── timescaledb.columnstore.go  # ColumnStoreOrder, ColumnstoreAscending, ColumnstoreDescending, ColumnstoreSettings, …

@@ -1,0 +1,138 @@
+package repository
+
+import (
+	"errors"
+	"slices"
+	"testing"
+)
+
+func TestExpressionRenderRenumbersPlaceholdersAfterExistingArguments(t *testing.T) {
+	args := []any{"existing"}
+	sql, err := Raw("COALESCE(?, ?) || '?' || \"a?\" ?? ?", 1, 2, 3).render(&args)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if want := `COALESCE($2, $3) || '?' || "a?" ? $4`; sql != want {
+		t.Fatalf("sql = %q, want %q", sql, want)
+	}
+	if want := []any{"existing", 1, 2, 3}; !slices.Equal(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+}
+
+func TestExpressionRenderKeepsEscapedQuotesInsideLiterals(t *testing.T) {
+	var args []any
+	sql, err := Raw("'it''s ?' = ?", "value").render(&args)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if want := "'it''s ?' = $1"; sql != want {
+		t.Fatalf("sql = %q, want %q", sql, want)
+	}
+}
+
+func TestExpressionRenderRejectsPlaceholderMismatch(t *testing.T) {
+	for name, expression := range map[string]Expression{
+		"more placeholders": Raw("? + ?", 1),
+		"more arguments":    Raw("?", 1, 2),
+		"invalid cast":      Cast(1, "uuid; DROP TABLE x"),
+		"invalid any":       Any([]int{1}, ""),
+		"invalid excluded":  Excluded("a.b"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var args []any
+			if _, err := expression.render(&args); !errors.Is(err, ErrInvalidExpression) {
+				t.Fatalf("err = %v, want ErrInvalidExpression", err)
+			}
+		})
+	}
+}
+
+func TestExpressionHelpersRenderTheirSQL(t *testing.T) {
+	for name, test := range map[string]struct {
+		expression Expression
+		want       string
+	}{
+		"cast":     {Cast("id", "uuid"), "$1::uuid"},
+		"any":      {Any([]string{"a"}, "text[]"), "ANY($1::text[])"},
+		"typed":    {Cast(1, "numeric(78, 0)"), "$1::numeric(78, 0)"},
+		"excluded": {Excluded("name"), "EXCLUDED.name"},
+		"raw":      {Raw("NOW()"), "NOW()"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var args []any
+			sql, err := test.expression.render(&args)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if sql != test.want {
+				t.Fatalf("sql = %q, want %q", sql, test.want)
+			}
+		})
+	}
+}
+
+func TestStatementsBindExpressionsInWhereSetAndCTEs(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	for name, test := range map[string]struct {
+		statement Statement
+		sql       string
+		args      []any
+	}{
+		"select": {
+			repo.Select().
+				With("wanted", "SELECT unnest(?::int[]) AS id", []int{1, 2}).
+				Where("name", Equals, "a").
+				Where("id", Equals, Any([]int{1, 2}, "int[]")).
+				Where("score", Greater, Raw("? * 2", 5)),
+			"WITH wanted AS (SELECT unnest($1::int[]) AS id) SELECT id, name, score, category FROM items" +
+				" WHERE name = $2 AND id = ANY($3::int[]) AND score > $4 * 2",
+			[]any{[]int{1, 2}, "a", []int{1, 2}, 5},
+		},
+		"verbatim cte": {
+			repo.Select().With("tagged", "SELECT data ? 'key' FROM tags"),
+			"WITH tagged AS (SELECT data ? 'key' FROM tags) SELECT id, name, score, category FROM items",
+			nil,
+		},
+		"insert": {
+			repo.Insert().Set("name", "a").Set("score", Raw("? + 1", 1)),
+			"INSERT INTO items (name, score) VALUES ($1, $2 + 1)",
+			[]any{"a", 1},
+		},
+		"update": {
+			repo.Update().
+				With("source", "SELECT ? AS score", 7).
+				Set("score", Raw("(SELECT score FROM source)")).
+				Set("name", "b").
+				Where("id", In, 1, Cast("2", "int")),
+			"WITH source AS (SELECT $1 AS score) UPDATE items SET score = (SELECT score FROM source), name = $2" +
+				" WHERE id IN ($3, $4::int)",
+			[]any{7, "b", 1, "2"},
+		},
+		"delete": {
+			repo.Delete().Where("id", Equals, Cast("1", "int")),
+			"DELETE FROM items WHERE id = $1::int",
+			[]any{"1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sql, args, err := test.statement.Build()
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			if sql != test.sql {
+				t.Fatalf("sql = %q\nwant  %q", sql, test.sql)
+			}
+			if len(args) != len(test.args) {
+				t.Fatalf("args = %v, want %v", args, test.args)
+			}
+		})
+	}
+}
+
+func TestStatementsValidateExcludedProperties(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	if _, _, err := repo.Update().Set("name", Excluded("missing")).Build(); err == nil {
+		t.Fatal("Build accepted an unknown excluded property")
+	}
+}

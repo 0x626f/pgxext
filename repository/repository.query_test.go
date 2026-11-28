@@ -656,7 +656,7 @@ func TestUpdate_OrWhereWithAnd(t *testing.T) {
 		Set("category", "changed").
 		Where("name", Equals, "alpha").
 		OrWhere("name", Equals, "gamma").
-		Where("score", Greeter, 15).
+		Where("score", Greater, 15).
 		Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -885,7 +885,7 @@ func TestSelect_WhereGt(t *testing.T) {
 	insertItem(t, ds, "high", 20, "x")
 
 	repo := NewRepository[testItem](ds, "test_repo_items")
-	rows, err := repo.Select().Where("score", Greeter, 5).Execute(context.Background())
+	rows, err := repo.Select().Where("score", Greater, 5).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -921,7 +921,7 @@ func TestSelect_WhereGte(t *testing.T) {
 	insertItem(t, ds, "c", 15, "x")
 
 	repo := NewRepository[testItem](ds, "test_repo_items")
-	rows, err := repo.Select().Where("score", GreeterOrEqual, 10).Execute(context.Background())
+	rows, err := repo.Select().Where("score", GreaterOrEqual, 10).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -1374,7 +1374,7 @@ func TestCount_WithMultipleWheres(t *testing.T) {
 	repo := NewRepository[testItem](ds, "test_repo_items")
 	count, err := repo.Select().
 		Where("category", Equals, "eng").
-		Where("score", GreeterOrEqual, 10).
+		Where("score", GreaterOrEqual, 10).
 		Count(context.Background())
 	if err != nil {
 		t.Fatalf("Count: %v", err)
