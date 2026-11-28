@@ -45,6 +45,8 @@
   whenever it is built, including `Build`; the `OnSelect`, `OnInsert`,
   `OnUpdate` and `OnDelete` helpers call several in a row.
   `UpdateQuery.Unset` removes assignments.
+- `ai/skills/pgxext/SKILL.md`: a usage guide for AI agents that use the module
+  as a dependency, linked from `AGENTS.md` and the README.
 - Entity properties, generic over the entity type:
   `PrimaryKeyUUIDEntityProperty[T]`, `PrimaryKeySequenceEntityProperty[T]`,
   `CreatedAtEntityProperty[T]` and `UpdatedAtEntityProperty[T]`.

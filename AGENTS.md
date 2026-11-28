@@ -1,5 +1,10 @@
 # Repository instructions for agents
 
+**Using pgxext as a dependency from another project?** Read
+[ai/skills/pgxext/SKILL.md](ai/skills/pgxext/SKILL.md): it is the usage guide
+for agents. The rest of this file applies only to changes inside this
+repository.
+
 This file is binding for every agent (Claude, Codex or any other) working in
 `github.com/0x626f/pgxext`. `CLAUDE.md` points here; there is no other agent configuration in this
 repository. Repository skills live only in `ai/skills/<name>/SKILL.md`: never

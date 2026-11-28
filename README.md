@@ -29,6 +29,10 @@
 - **Functional** — builders for PostgreSQL views, materialized views, and functions.
 - **TimescaleDB** — safe hypertable, frame/gapfill, continuous-aggregate, policy, and metadata primitives.
 
+**AI agents** using this module from another project: read
+[`ai/skills/pgxext/SKILL.md`](ai/skills/pgxext/SKILL.md), the usage rules and
+pitfalls the API does not enforce.
+
 ---
 
 ## Quick start
