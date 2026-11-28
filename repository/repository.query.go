@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -443,12 +444,17 @@ func (query *SelectQuery[T]) scanRow(ctx context.Context, tx []pgx.Tx, sql strin
 
 // ── InsertQuery ───────────────────────────────────────────────────────────────
 
-// InsertQuery builds INSERT queries.
+// InsertQuery builds INSERT queries, from Set values, from entities, or from
+// both: Set then overrides or adds a column for every entity row.
 type InsertQuery[T any] struct {
 	repo             *Repository[T]
 	sets             []SetClause
+	entities         []*T
+	omitted          []Property
 	conflictCols     []Property
 	updateOnConflict []Property
+	conflict         *conflictClause
+	returning        returningClause
 }
 
 // Set adds a column value. The value may be an Expression.
@@ -457,55 +463,150 @@ func (query *InsertQuery[T]) Set(prop Property, value any) *InsertQuery[T] {
 	return query
 }
 
-// UpdateOnConflict adds an upsert clause.
+// Entity inserts every mapped property of entity, except the omitted ones.
+func (query *InsertQuery[T]) Entity(entity *T) *InsertQuery[T] {
+	query.entities = append(query.entities, entity)
+	return query
+}
+
+// Entities inserts every entity as one row of a multi-row VALUES list.
+func (query *InsertQuery[T]) Entities(entities ...*T) *InsertQuery[T] {
+	query.entities = append(query.entities, entities...)
+	return query
+}
+
+// Omit leaves props out of the entity columns, for columns that the database
+// fills: Omit("id", "created_at").
+func (query *InsertQuery[T]) Omit(props ...Property) *InsertQuery[T] {
+	query.omitted = append(query.omitted, props...)
+	return query
+}
+
+// UpdateOnConflict adds an upsert clause. It cannot be combined with
+// OnConflict or OnConstraint.
 func (query *InsertQuery[T]) UpdateOnConflict(conflictCols []Property, updateCols ...Property) *InsertQuery[T] {
 	query.conflictCols = conflictCols
 	query.updateOnConflict = updateCols
 	return query
 }
 
+// OnConflict sets the conflict target to props, completed by DoNothing or
+// DoUpdate.
+func (query *InsertQuery[T]) OnConflict(props ...Property) *InsertQuery[T] {
+	query.conflictClause().target = append(query.conflictClause().target, props...)
+	return query
+}
+
+// OnConstraint sets the conflict target to the named constraint, completed by
+// DoNothing or DoUpdate.
+func (query *InsertQuery[T]) OnConstraint(name string) *InsertQuery[T] {
+	query.conflictClause().constraint = name
+	return query
+}
+
+// DoNothing skips rows that conflict. Without OnConflict or OnConstraint it
+// skips a conflict on any constraint.
+func (query *InsertQuery[T]) DoNothing() *InsertQuery[T] {
+	conflict := query.conflictClause()
+	conflict.nothing, conflict.update = true, nil
+	return query
+}
+
+// DoUpdate updates the existing row of a conflict with the assignments and
+// conditions configured by build.
+func (query *InsertQuery[T]) DoUpdate(build func(*ConflictUpdate)) *InsertQuery[T] {
+	update := &ConflictUpdate{}
+	if build != nil {
+		build(update)
+	}
+	conflict := query.conflictClause()
+	conflict.nothing, conflict.update = false, update
+	return query
+}
+
+func (query *InsertQuery[T]) conflictClause() *conflictClause {
+	if query.conflict == nil {
+		query.conflict = &conflictClause{}
+	}
+	return query.conflict
+}
+
+// Returning adds RETURNING props, or every mapped property when props is
+// empty, for All and One.
+func (query *InsertQuery[T]) Returning(props ...Property) *InsertQuery[T] {
+	query.returning.add(props)
+	return query
+}
+
+// insertColumns returns the inserted columns: the entity columns without the
+// omitted ones, then the Set columns that no entity column already names.
+func (query *InsertQuery[T]) insertColumns() []Property {
+	var columns []Property
+	if len(query.entities) > 0 {
+		columns = slices.DeleteFunc(slices.Clone(query.repo.properties), func(property Property) bool {
+			return slices.Contains(query.omitted, property)
+		})
+	}
+	for _, set := range query.sets {
+		if len(query.entities) == 0 || !slices.Contains(columns, set.property) {
+			columns = append(columns, set.property)
+		}
+	}
+	return columns
+}
+
+func (query *InsertQuery[T]) validate() error {
+	properties := slices.Concat(query.omitted, query.conflictCols, query.updateOnConflict, query.returning.properties)
+	for _, set := range query.sets {
+		properties = append(properties, set.property)
+		properties = append(properties, expressionProperties(set.value)...)
+	}
+	if query.conflict != nil {
+		if len(query.conflictCols) > 0 || len(query.updateOnConflict) > 0 {
+			return errors.New("repository: UpdateOnConflict cannot be combined with OnConflict or OnConstraint")
+		}
+		properties = append(properties, query.conflict.properties()...)
+	}
+	if slices.Contains(query.entities, nil) {
+		return fmt.Errorf("repository: nil entity to insert into table %q", query.repo.table)
+	}
+	return query.repo.validateProperties(properties)
+}
+
 // Build returns the INSERT SQL and its arguments.
 func (query *InsertQuery[T]) Build() (string, []any, error) {
-	if len(query.sets) == 0 {
+	if err := query.validate(); err != nil {
+		return "", nil, err
+	}
+	columns := query.insertColumns()
+	if len(columns) == 0 {
 		return "", nil, fmt.Errorf("repository: no columns to insert for table %q", query.repo.table)
 	}
 
-	setProps := make([]Property, len(query.sets))
-	setValues := make([]any, len(query.sets))
-	for i, s := range query.sets {
-		setProps[i] = s.property
-		setValues[i] = s.value
-	}
-	if err := query.repo.validateProperties(setProps); err != nil {
-		return "", nil, err
-	}
-	if err := query.repo.validateProperties(expressionProperties(setValues...)); err != nil {
-		return "", nil, err
-	}
-	if err := query.repo.validateProperties(query.conflictCols); err != nil {
-		return "", nil, err
-	}
-	if err := query.repo.validateProperties(query.updateOnConflict); err != nil {
-		return "", nil, err
-	}
-
 	var args []any
-	cols := make([]string, len(query.sets))
-	placeholders := make([]string, len(query.sets))
-	for i, s := range query.sets {
-		cols[i] = s.property
-		placeholder, err := bind(s.value, &args)
-		if err != nil {
-			return "", nil, err
+	rows := max(len(query.entities), 1)
+	values := make([]string, rows)
+	for row := range rows {
+		placeholders := make([]string, len(columns))
+		for index, column := range columns {
+			value, err := query.columnValue(row, column)
+			if err != nil {
+				return "", nil, err
+			}
+			placeholder, err := bind(value, &args)
+			if err != nil {
+				return "", nil, err
+			}
+			placeholders[index] = placeholder
 		}
-		placeholders[i] = placeholder
+		values[row] = "(" + strings.Join(placeholders, ", ") + ")"
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "INSERT INTO %s (%s) VALUES (%s)",
+	fmt.Fprintf(&sb, "INSERT INTO %s (%s) VALUES %s",
 		query.repo.table,
-		strings.Join(cols, ", "),
-		strings.Join(placeholders, ", "),
+		strings.Join(columns, ", "),
+		strings.Join(values, ", "),
 	)
 
 	if len(query.conflictCols) > 0 && len(query.updateOnConflict) > 0 {
@@ -518,8 +619,23 @@ func (query *InsertQuery[T]) Build() (string, []any, error) {
 			strings.Join(setClauses, ", "),
 		)
 	}
+	if query.conflict != nil {
+		if err := query.conflict.write(&sb, &args); err != nil {
+			return "", nil, err
+		}
+	}
+	query.returning.write(&sb, query.repo.table, query.repo.properties, false)
 
 	return sb.String(), args, nil
+}
+
+// columnValue returns the value of column for row: the Set value when one
+// names the column, otherwise the entity's field.
+func (query *InsertQuery[T]) columnValue(row int, column Property) (any, error) {
+	if index := slices.IndexFunc(query.sets, func(set SetClause) bool { return set.property == column }); index >= 0 {
+		return query.sets[index].value, nil
+	}
+	return query.repo.fieldValue(query.entities[row], column)
 }
 
 func (query *InsertQuery[T]) dataSource() *pgxext.DataSource {
@@ -532,14 +648,35 @@ func (query *InsertQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, 
 	return execute(ctx, query, tx)
 }
 
+// All runs the INSERT query and returns the RETURNING rows, every mapped
+// property when Returning was not called. Rows skipped by DoNothing are not
+// returned.
+func (query *InsertQuery[T]) All(ctx context.Context, tx ...pgx.Tx) ([]*T, error) {
+	returning := *query
+	returning.returning.require()
+	return collectReturning[T](ctx, &returning, returning.returning, tx)
+}
+
+// One runs the INSERT query like All and returns its only row. It returns
+// ErrNotFound when DoNothing skipped the row.
+func (query *InsertQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) {
+	results, err := query.All(ctx, tx...)
+	if err != nil {
+		return nil, err
+	}
+	return only(results)
+}
+
 // ── UpdateQuery ───────────────────────────────────────────────────────────────
 
 // UpdateQuery builds UPDATE queries.
 type UpdateQuery[T any] struct {
-	repo   *Repository[T]
-	ctes   []CTEClause
-	sets   []SetClause
-	wheres []WhereClause
+	repo      *Repository[T]
+	ctes      []CTEClause
+	sets      []SetClause
+	from      []fromClause
+	wheres    []WhereClause
+	returning returningClause
 }
 
 // With adds a CTE. Arguments bind as in SelectQuery.With.
@@ -557,6 +694,24 @@ func (query *UpdateQuery[T]) WithRecursive(name, sql string, args ...any) *Updat
 // Set adds an assignment. The value may be an Expression.
 func (query *UpdateQuery[T]) Set(prop Property, value any) *UpdateQuery[T] {
 	query.sets = append(query.sets, SetClause{property: prop, value: value})
+	return query
+}
+
+// From adds a table to UPDATE … FROM, whose columns the assignments and
+// conditions can reference as qualified properties.
+func (query *UpdateQuery[T]) From(table string, alias ...string) *UpdateQuery[T] {
+	from := fromClause{table: table}
+	if len(alias) > 0 {
+		from.alias = alias[0]
+	}
+	query.from = append(query.from, from)
+	return query
+}
+
+// Returning adds RETURNING props, or every mapped property when props is
+// empty, for All and One.
+func (query *UpdateQuery[T]) Returning(props ...Property) *UpdateQuery[T] {
+	query.returning.add(props)
 	return query
 }
 
@@ -619,6 +774,14 @@ func (query *UpdateQuery[T]) Build() (string, []any, error) {
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
 		return "", nil, err
 	}
+	if err := query.repo.validateProperties(query.returning.properties); err != nil {
+		return "", nil, err
+	}
+	for _, from := range query.from {
+		if err := from.validate(); err != nil {
+			return "", nil, err
+		}
+	}
 
 	var args []any
 	var sb strings.Builder
@@ -635,12 +798,20 @@ func (query *UpdateQuery[T]) Build() (string, []any, error) {
 		setClauses = append(setClauses, s.property+" = "+placeholder)
 	}
 	fmt.Fprintf(&sb, "UPDATE %s SET %s", query.repo.table, strings.Join(setClauses, ", "))
+	if len(query.from) > 0 {
+		tables := make([]string, len(query.from))
+		for index, from := range query.from {
+			tables[index] = from.String()
+		}
+		fmt.Fprintf(&sb, " FROM %s", strings.Join(tables, ", "))
+	}
 
 	if clause, err := buildWhereSQL(query.wheres, &args); err != nil {
 		return "", nil, err
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
+	query.returning.write(&sb, query.repo.table, query.repo.properties, len(query.from) > 0)
 
 	return sb.String(), args, nil
 }
@@ -654,13 +825,32 @@ func (query *UpdateQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, 
 	return execute(ctx, query, tx)
 }
 
+// All runs the UPDATE query and returns the updated rows, every mapped
+// property when Returning was not called.
+func (query *UpdateQuery[T]) All(ctx context.Context, tx ...pgx.Tx) ([]*T, error) {
+	returning := *query
+	returning.returning.require()
+	return collectReturning[T](ctx, &returning, returning.returning, tx)
+}
+
+// One runs the UPDATE query like All and returns its only row: ErrNotFound
+// when no row was updated and ErrMultipleRows when more than one was.
+func (query *UpdateQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) {
+	results, err := query.All(ctx, tx...)
+	if err != nil {
+		return nil, err
+	}
+	return only(results)
+}
+
 // ── DeleteQuery ───────────────────────────────────────────────────────────────
 
 // DeleteQuery builds DELETE queries.
 type DeleteQuery[T any] struct {
-	repo   *Repository[T]
-	ctes   []CTEClause
-	wheres []WhereClause
+	repo      *Repository[T]
+	ctes      []CTEClause
+	wheres    []WhereClause
+	returning returningClause
 }
 
 // With adds a CTE. Arguments bind as in SelectQuery.With.
@@ -713,11 +903,21 @@ func (query *DeleteQuery[T]) OrWhereGroup(build func(*Conditions)) *DeleteQuery[
 	return query
 }
 
+// Returning adds RETURNING props, or every mapped property when props is
+// empty, for All and One.
+func (query *DeleteQuery[T]) Returning(props ...Property) *DeleteQuery[T] {
+	query.returning.add(props)
+	return query
+}
+
 // Build returns the DELETE SQL and its arguments.
 func (query *DeleteQuery[T]) Build() (string, []any, error) {
 	var args []any
 	var sb strings.Builder
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
+		return "", nil, err
+	}
+	if err := query.repo.validateProperties(query.returning.properties); err != nil {
 		return "", nil, err
 	}
 	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
@@ -730,6 +930,7 @@ func (query *DeleteQuery[T]) Build() (string, []any, error) {
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
+	query.returning.write(&sb, query.repo.table, query.repo.properties, false)
 
 	return sb.String(), args, nil
 }
@@ -741,6 +942,24 @@ func (query *DeleteQuery[T]) dataSource() *pgxext.DataSource {
 // Execute runs the DELETE query and returns the number of deleted rows.
 func (query *DeleteQuery[T]) Execute(ctx context.Context, tx ...pgx.Tx) (int64, error) {
 	return execute(ctx, query, tx)
+}
+
+// All runs the DELETE query and returns the deleted rows, every mapped
+// property when Returning was not called.
+func (query *DeleteQuery[T]) All(ctx context.Context, tx ...pgx.Tx) ([]*T, error) {
+	returning := *query
+	returning.returning.require()
+	return collectReturning[T](ctx, &returning, returning.returning, tx)
+}
+
+// One runs the DELETE query like All and returns its only row: ErrNotFound
+// when no row was deleted and ErrMultipleRows when more than one was.
+func (query *DeleteQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) {
+	results, err := query.All(ctx, tx...)
+	if err != nil {
+		return nil, err
+	}
+	return only(results)
 }
 
 // ── SQL helpers ───────────────────────────────────────────────────────────────

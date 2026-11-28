@@ -223,3 +223,70 @@ func (lock lockClause) write(sb *strings.Builder) {
 		sb.WriteString(" " + lock.wait)
 	}
 }
+
+// returningClause is a RETURNING clause: the listed properties, or every
+// mapped property when none are listed.
+type returningClause struct {
+	enabled    bool
+	properties []Property
+}
+
+func (returning *returningClause) add(properties []Property) {
+	returning.enabled = true
+	returning.properties = append(returning.properties, properties...)
+}
+
+// require enables the clause, returning every mapped property unless
+// properties were listed.
+func (returning *returningClause) require() {
+	returning.enabled = true
+}
+
+// partial reports whether only some properties are returned, so rows are
+// scanned leniently.
+func (returning returningClause) partial() bool {
+	return len(returning.properties) > 0
+}
+
+// write renders the clause, qualifying properties with table when the
+// statement reads other tables.
+func (returning returningClause) write(sb *strings.Builder, table string, mapped []Property, qualify bool) {
+	if !returning.enabled {
+		return
+	}
+	properties := returning.properties
+	if len(properties) == 0 {
+		properties = mapped
+	}
+	columns := make([]string, len(properties))
+	for index, property := range properties {
+		if qualify && !strings.Contains(property, ".") {
+			property = table + "." + property
+		}
+		columns[index] = property
+	}
+	sb.WriteString(" RETURNING " + strings.Join(columns, ", "))
+}
+
+// fromClause is a table of UPDATE … FROM.
+type fromClause struct {
+	table string
+	alias string
+}
+
+func (from fromClause) validate() error {
+	if !isIdentifier(from.table) && !isQualifiedProperty(from.table) {
+		return fmt.Errorf("repository: invalid FROM table %q", from.table)
+	}
+	if from.alias != "" && !isIdentifier(from.alias) {
+		return fmt.Errorf("repository: invalid FROM alias %q", from.alias)
+	}
+	return nil
+}
+
+func (from fromClause) String() string {
+	if from.alias == "" {
+		return from.table
+	}
+	return from.table + " AS " + from.alias
+}

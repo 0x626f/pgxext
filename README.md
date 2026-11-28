@@ -204,6 +204,31 @@ that are not selected keep their zero value. `OrderBy` calls accumulate keys.
 `Count` and `Exists` ignore the projection, order, paging and lock. Join tables,
 aliases and conditions must be identifiers or qualified identifiers.
 
+**Entities, upserts and RETURNING**
+
+```go
+created, err := repo.Insert().
+    Entities(&alice, &bob).                       // multi-row VALUES from mapped fields
+    Omit("id", "created_at").                     // columns the database fills
+    Set("updated_at", repository.Raw("NOW()")).   // overrides or adds a column for every row
+    OnConflict("email").
+    DoUpdate(func(update *repository.ConflictUpdate) {
+        update.SetExcluded("name").
+            Set("visits", repository.Raw("users.visits + 1")).
+            WhereExpression(repository.Raw("users.locked = FALSE"))
+    }).
+    Returning("id", "email").                     // empty Returning() returns every mapped property
+    All(ctx, tx)
+
+_, err = repo.Insert().Set("email", email).OnConflict("email").DoNothing().One(ctx) // ErrNotFound when skipped
+```
+
+`OnConstraint(name)` targets a named constraint. `UpdateOnConflict` remains for
+the plain `col = EXCLUDED.col` upsert and cannot be combined with `OnConflict`.
+`UpdateQuery` and `DeleteQuery` take `Returning` too and run with `All` or
+`One`. `UpdateQuery.From(table, alias)` builds `UPDATE … FROM`, qualifying the
+returned columns with the table.
+
 **One, Build and Collect**
 
 `One` returns `ErrNotFound` or `ErrMultipleRows` unless exactly one row
@@ -369,6 +394,7 @@ github.com/0x626f/pgxext
 │   └── notification.types.go  # Operation, PayloadProperty, Payload, Event
 ├── repository/
 │   ├── repository.conditions.go  # Conditions, WHERE groups and rendering
+│   ├── repository.conflict.go  # ConflictUpdate, ON CONFLICT rendering
 │   ├── repository.execution.go  # Statement, Collect, CollectOne, transaction selection
 │   ├── repository.expression.go  # Expression, Raw, Excluded, Cast, Any
 │   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery

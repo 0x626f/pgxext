@@ -59,6 +59,24 @@ func only[T any](results []*T) (*T, error) {
 	}
 }
 
+// collectReturning runs a statement with a RETURNING clause and scans its
+// rows into T, leniently when only some properties are returned.
+func collectReturning[T any](ctx context.Context, statement Statement, returning returningClause, tx []pgx.Tx) ([]*T, error) {
+	sql, args, err := statement.Build()
+	if err != nil {
+		return nil, err
+	}
+	session, err := newSession(statement.dataSource(), tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := session.query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectEntities[T](rows, returning.partial())
+}
+
 // collectEntities scans every row into T by column name. A lenient scan
 // leaves the fields of T without a column at their zero value, for queries
 // that select only some properties.

@@ -3,6 +3,7 @@ package repository
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/0x626f/pgxext"
@@ -17,6 +18,7 @@ type Repository[T any] struct {
 	table       string
 	properties  []Property
 	propertySet map[string]struct{}
+	fields      map[Property][]int
 }
 
 // NewRepository creates a Repository.
@@ -36,6 +38,7 @@ func NewRepository[T any](source *pgxext.DataSource, table string) *Repository[T
 		table:       table,
 		properties:  props,
 		propertySet: set,
+		fields:      inspectFields(t),
 	}
 }
 
@@ -115,6 +118,26 @@ func isIdentifier(s string) bool {
 	return true
 }
 
+// fieldValue returns the value of the field mapped to property in entity.
+func (repository *Repository[T]) fieldValue(entity *T, property Property) (any, error) {
+	index, ok := repository.fields[property]
+	if !ok {
+		return nil, fmt.Errorf("%s repository: unknown property %q", repository.table, property)
+	}
+	value := reflect.ValueOf(entity).Elem()
+	for value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return nil, fmt.Errorf("%s repository: nil entity", repository.table)
+		}
+		value = value.Elem()
+	}
+	field := value.FieldByIndex(index)
+	if !field.CanInterface() {
+		return nil, fmt.Errorf("%s repository: property %q is not readable", repository.table, property)
+	}
+	return field.Interface(), nil
+}
+
 // ── introspection ─────────────────────────────────────────────────────────────
 
 func inspectProperties(t reflect.Type) []Property {
@@ -155,4 +178,36 @@ func collectProperties(t reflect.Type, props []Property) []Property {
 		props = append(props, col)
 	}
 	return props
+}
+
+// inspectFields returns the field index path of every mapped column, by the
+// rules of collectProperties.
+func inspectFields(t reflect.Type) map[Property][]int {
+	fields := map[Property][]int{}
+	collectFields(t, nil, fields)
+	return fields
+}
+
+func collectFields(t reflect.Type, parent []int, fields map[Property][]int) {
+	for sf := range t.Fields() {
+		if sf.PkgPath != "" && !sf.Anonymous {
+			continue
+		}
+		index := append(slices.Clone(parent), sf.Index...)
+		if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
+			collectFields(sf.Type, index, fields)
+			continue
+		}
+		column, tagPresent := sf.Tag.Lookup("db")
+		if tagPresent {
+			column, _, _ = strings.Cut(column, ",")
+		}
+		if column == "-" {
+			continue
+		}
+		if !tagPresent || column == "" {
+			column = sf.Name
+		}
+		fields[column] = index
+	}
 }

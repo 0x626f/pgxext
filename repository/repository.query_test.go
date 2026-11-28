@@ -2,7 +2,9 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/0x626f/pgxext"
@@ -2024,5 +2026,111 @@ func TestSelectSkipLockedSkipsRowsLockedByAnotherTransaction(t *testing.T) {
 	claimed, err := repo.Select().OrderBy("score", ASC).ForUpdate().SkipLocked().Execute(ctx, claimer)
 	if err != nil || len(claimed) != 1 || claimed[0].Name != "second" {
 		t.Fatalf("claim = %+v, %v; want only second", claimed, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Entity inserts, RETURNING and UPDATE … FROM
+// ---------------------------------------------------------------------------
+
+func TestInsertBuildsEntityRows(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	first := &testItem{ID: 9, Name: "a", Score: 1, Category: "x"}
+	second := &testItem{Name: "b", Score: 2, Category: "y"}
+
+	sql, args, err := repo.Insert().Entities(first, second).Omit("id").Set("category", Raw("upper(?)", "z")).Returning().Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	want := "INSERT INTO items (name, score, category) VALUES ($1, $2, upper($3)), ($4, $5, upper($6))" +
+		" RETURNING id, name, score, category"
+	if sql != want {
+		t.Fatalf("sql = %q\nwant  %q", sql, want)
+	}
+	if wantArgs := []any{"a", 1, "z", "b", 2, "z"}; !slices.Equal(args, wantArgs) {
+		t.Fatalf("args = %v, want %v", args, wantArgs)
+	}
+	if _, _, err := repo.Insert().Entity(nil).Build(); err == nil {
+		t.Fatal("Build accepted a nil entity")
+	}
+	if _, _, err := repo.Insert().Entity(first).Omit("id", "name", "score", "category").Build(); err == nil {
+		t.Fatal("Build accepted an entity with every column omitted")
+	}
+}
+
+func TestInsertReadsEmbeddedEntityFields(t *testing.T) {
+	type audit struct {
+		CreatedBy string `db:"created_by"`
+	}
+	type record struct {
+		audit
+		ID int `db:"id"`
+	}
+	repo := NewRepository[record](nil, "records")
+	_, args, err := repo.Insert().Entity(&record{audit: audit{CreatedBy: "owner"}, ID: 3}).Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if want := []any{"owner", 3}; !slices.Equal(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+}
+
+func TestUpdateAndDeleteBuildFromAndReturning(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	sql, _, err := repo.Update().
+		Set("score", Raw("s.score")).
+		From("scores", "s").
+		WhereExpression(Raw("s.name = items.name")).
+		Returning("id", "score").
+		Build()
+	want := "UPDATE items SET score = s.score FROM scores AS s WHERE (s.name = items.name) RETURNING items.id, items.score"
+	if err != nil || sql != want {
+		t.Fatalf("update = %q, %v\nwant     %q", sql, err, want)
+	}
+	sql, _, err = repo.Delete().Where("id", Equals, 1).Returning().Build()
+	if want := "DELETE FROM items WHERE id = $1 RETURNING id, name, score, category"; err != nil || sql != want {
+		t.Fatalf("delete = %q, %v; want %q", sql, err, want)
+	}
+	if _, _, err := repo.Update().Set("name", "a").From("a; DROP").Build(); err == nil {
+		t.Fatal("Build accepted an invalid FROM table")
+	}
+	if _, _, err := repo.Delete().Returning("missing").Build(); err == nil {
+		t.Fatal("Build accepted an unknown RETURNING property")
+	}
+}
+
+func TestEntityInsertAndReturningAgainstPostgres(t *testing.T) {
+	ds := integrationDS(t)
+	setupDB(t, ds)
+	ctx := t.Context()
+	repo := NewRepository[testItem](ds, "test_repo_items")
+
+	tx, err := ds.NewTransaction(ctx)
+	if err != nil {
+		t.Fatalf("NewTransaction: %v", err)
+	}
+	defer tx.Rollback(ctx)
+	inserted, err := repo.Insert().Entities(
+		&testItem{Name: "a", Score: 1, Category: "x"},
+		&testItem{Name: "b", Score: 2, Category: "x"},
+	).Omit("id").All(ctx, tx)
+	if err != nil || len(inserted) != 2 || inserted[0].ID == 0 || inserted[1].Name != "b" {
+		t.Fatalf("insert = %+v, %v", inserted, err)
+	}
+
+	updated, err := repo.Update().Set("score", Raw("score + ?", 10)).Where("name", Equals, "a").One(ctx, tx)
+	if err != nil || updated.Score != 11 || updated.Category != "x" {
+		t.Fatalf("update = %+v, %v; want score 11", updated, err)
+	}
+	if _, err := repo.Update().Set("score", 0).One(ctx, tx); !errors.Is(err, ErrMultipleRows) {
+		t.Fatalf("update all: err = %v, want ErrMultipleRows", err)
+	}
+	deleted, err := repo.Delete().Where("category", Equals, "x").Returning("name").All(ctx, tx)
+	if err != nil || len(deleted) != 2 || deleted[0].Name == "" || deleted[0].ID != 0 {
+		t.Fatalf("delete = %+v, %v; want two names and zero ids", deleted, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 }
