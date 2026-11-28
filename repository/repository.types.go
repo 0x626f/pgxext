@@ -24,6 +24,9 @@ var (
 	// ErrInvalidExpression is returned for an Expression whose placeholders do
 	// not match its arguments, or whose type or property is not an identifier.
 	ErrInvalidExpression = errors.New("repository: invalid expression")
+	// ErrInvalidAddress is returned for an entity whose Schema or Table is
+	// not an identifier.
+	ErrInvalidAddress = errors.New("repository: invalid table address")
 )
 
 // ── Operator ─────────────────────────────────────────────────────────────────

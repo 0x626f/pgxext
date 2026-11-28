@@ -6,7 +6,7 @@ import (
 )
 
 func TestWhereGroupsAndExpressionsRenderNestedConditions(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	sql, args, err := repo.Select().
 		Where("category", Equals, "eng").
 		WhereGroup(func(group *Conditions) {
@@ -21,7 +21,7 @@ func TestWhereGroupsAndExpressionsRenderNestedConditions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	want := "SELECT id, name, score, category FROM items WHERE category = $1 AND" +
+	want := "SELECT id, name, score, category FROM test_repo_items WHERE category = $1 AND" +
 		" ((((name = $2 AND score > $3) OR (name = $4 AND (score <= $5)))) OR (id = $6))"
 	if sql != want {
 		t.Fatalf("sql = %q\nwant  %q", sql, want)
@@ -32,7 +32,7 @@ func TestWhereGroupsAndExpressionsRenderNestedConditions(t *testing.T) {
 }
 
 func TestWhereGroupsValidatePropertiesAndRejectEmptyGroups(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	if _, _, err := repo.Select().WhereGroup(func(group *Conditions) {
 		group.Where("missing", Equals, 1)
 	}).Build(); err == nil {
@@ -44,7 +44,7 @@ func TestWhereGroupsValidatePropertiesAndRejectEmptyGroups(t *testing.T) {
 	sql, _, err := repo.Update().Set("name", "x").OrWhereGroup(func(group *Conditions) {
 		group.Where("id", Equals, 1).OrWhere("id", Equals, 2)
 	}).Build()
-	if want := "UPDATE items SET name = $1 WHERE ((id = $2 OR id = $3))"; err != nil || sql != want {
+	if want := "UPDATE test_repo_items SET name = $1 WHERE ((id = $2 OR id = $3))"; err != nil || sql != want {
 		t.Fatalf("Build = %q, %v; want %q", sql, err, want)
 	}
 }

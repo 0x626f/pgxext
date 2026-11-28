@@ -18,6 +18,9 @@ type repositoryNotificationItem struct {
 	Status string `db:"status"`
 }
 
+func (repositoryNotificationItem) Table() string  { return "test_notifications" }
+func (repositoryNotificationItem) Schema() string { return "" }
+
 func integrationDS(t *testing.T) *pgxext.DataSource {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
@@ -192,7 +195,7 @@ func TestNotification_E2E_RepositoryInsertPayload(t *testing.T) {
 		}
 	})
 
-	repo := repository.NewRepository[repositoryNotificationItem](ds, "test_notifications")
+	repo := repository.NewRepository[repositoryNotificationItem](ds)
 	event := waitForNotification(t, ds, channel, func() {
 		if _, err := repo.Insert().
 			Set("name", "repo-alpha").

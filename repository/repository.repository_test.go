@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -14,6 +15,9 @@ type simpleStruct struct {
 	Name string `db:"name"`
 	Age  int    `db:"age"`
 }
+
+func (simpleStruct) Table() string  { return "users" }
+func (simpleStruct) Schema() string { return "" }
 
 type withOptions struct {
 	ID   int    `db:"id,omitempty"`
@@ -69,14 +73,62 @@ type empty struct{}
 // ---------------------------------------------------------------------------
 
 func TestNewRepository_Name(t *testing.T) {
-	tbl := NewRepository[simpleStruct](nil, "users")
+	tbl := NewRepository[simpleStruct](nil)
 	if tbl.table != "users" {
 		t.Errorf("table = %q, want %q", tbl.table, "users")
 	}
 }
 
+// scopedEntity declares its schema and implements IEntity on the pointer
+// receiver.
+type scopedEntity struct {
+	ID int `db:"id"`
+}
+
+func (*scopedEntity) Table() string  { return "events" }
+func (*scopedEntity) Schema() string { return "audit" }
+
+// invalidEntity has a table name that cannot be written unquoted.
+type invalidEntity struct {
+	ID int `db:"id"`
+}
+
+func (invalidEntity) Table() string  { return "events; DROP TABLE users" }
+func (invalidEntity) Schema() string { return "" }
+
+func TestNewRepositoryAddressesTheEntityTable(t *testing.T) {
+	for name, test := range map[string]struct {
+		table string
+		want  string
+	}{
+		"schema from entity":   {NewRepository[*scopedEntity](nil).Name(), "audit.events"},
+		"schema overridden":    {NewRepository[*scopedEntity](nil, WithSchema("tenant")).Name(), "tenant.events"},
+		"schema cleared":       {NewRepository[*scopedEntity](nil, WithSchema("")).Name(), "events"},
+		"unqualified by value": {NewRepository[simpleStruct](nil).Name(), "users"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if test.table != test.want {
+				t.Fatalf("Name() = %q, want %q", test.table, test.want)
+			}
+		})
+	}
+	sql, _, err := NewRepository[*scopedEntity](nil).Select().Build()
+	if want := "SELECT id FROM audit.events"; err != nil || sql != want {
+		t.Fatalf("Build = %q, %v; want %q", sql, err, want)
+	}
+}
+
+func TestNewRepositoryRejectsInvalidAddresses(t *testing.T) {
+	if _, _, err := NewRepository[invalidEntity](nil).Select().Build(); !errors.Is(err, ErrInvalidAddress) {
+		t.Fatalf("invalid table: err = %v, want ErrInvalidAddress", err)
+	}
+	if _, _, err := NewRepository[*scopedEntity](nil, WithSchema("a-b")).Delete().Build(); !errors.Is(err, ErrInvalidAddress) {
+		t.Fatalf("invalid schema: err = %v, want ErrInvalidAddress", err)
+	}
+}
+
 func TestNewRepository_PropertiesPopulated(t *testing.T) {
-	tbl := NewRepository[simpleStruct](nil, "t")
+	tbl := NewRepository[simpleStruct](nil)
 	want := []Property{"id", "name", "age"}
 	if !reflect.DeepEqual(tbl.properties, want) {
 		t.Errorf("properties = %v, want %v", tbl.properties, want)
@@ -84,14 +136,14 @@ func TestNewRepository_PropertiesPopulated(t *testing.T) {
 }
 
 func TestValidateProperties_QualifiedIdentifierAllowed(t *testing.T) {
-	tbl := NewRepository[simpleStruct](nil, "t")
+	tbl := NewRepository[simpleStruct](nil)
 	if err := tbl.validateProperties([]Property{"users.name", "public.users.id"}); err != nil {
 		t.Fatalf("validateProperties: %v", err)
 	}
 }
 
 func TestValidateProperties_InvalidQualifiedIdentifierRejected(t *testing.T) {
-	tbl := NewRepository[simpleStruct](nil, "t")
+	tbl := NewRepository[simpleStruct](nil)
 	if err := tbl.validateProperties([]Property{"users.name;DROP"}); err == nil {
 		t.Fatal("expected error for invalid qualified property, got nil")
 	}
@@ -195,7 +247,7 @@ func TestInspect_EmptyStruct(t *testing.T) {
 
 func TestInspect_PointerToStruct(t *testing.T) {
 	// NewRepository[T] must handle *T transparently.
-	tbl := NewRepository[*simpleStruct](nil, "t")
+	tbl := NewRepository[*simpleStruct](nil)
 	want := []Property{"id", "name", "age"}
 	if !reflect.DeepEqual(tbl.properties, want) {
 		t.Errorf("properties = %v, want %v", tbl.properties, want)

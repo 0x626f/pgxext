@@ -7,18 +7,18 @@ import (
 )
 
 func TestInsertBuildsConflictActions(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	for name, test := range map[string]struct {
 		query *InsertQuery[testItem]
 		want  string
 	}{
 		"do nothing on any constraint": {
 			repo.Insert().Set("name", "a").DoNothing(),
-			"INSERT INTO items (name) VALUES ($1) ON CONFLICT DO NOTHING",
+			"INSERT INTO test_repo_items (name) VALUES ($1) ON CONFLICT DO NOTHING",
 		},
 		"do nothing on columns": {
 			repo.Insert().Set("name", "a").OnConflict("name").DoNothing().Returning("id"),
-			"INSERT INTO items (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING id",
+			"INSERT INTO test_repo_items (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING id",
 		},
 		"do update": {
 			repo.Insert().Set("name", "a").Set("score", 1).
@@ -26,16 +26,16 @@ func TestInsertBuildsConflictActions(t *testing.T) {
 				DoUpdate(func(update *ConflictUpdate) {
 					update.SetExcluded("score").
 						Set("category", Raw("COALESCE(EXCLUDED.category, ?)", "none")).
-						WhereExpression(Raw("items.score < EXCLUDED.score"))
+						WhereExpression(Raw("test_repo_items.score < EXCLUDED.score"))
 				}),
-			"INSERT INTO items (name, score) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE" +
-				" SET score = EXCLUDED.score, category = COALESCE(EXCLUDED.category, $3) WHERE (items.score < EXCLUDED.score)",
+			"INSERT INTO test_repo_items (name, score) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE" +
+				" SET score = EXCLUDED.score, category = COALESCE(EXCLUDED.category, $3) WHERE (test_repo_items.score < EXCLUDED.score)",
 		},
 		"on constraint": {
 			repo.Insert().Set("name", "a").OnConstraint("items_name_key").DoUpdate(func(update *ConflictUpdate) {
-				update.Set("score", Raw("items.score + 1"))
+				update.Set("score", Raw("test_repo_items.score + 1"))
 			}),
-			"INSERT INTO items (name) VALUES ($1) ON CONFLICT ON CONSTRAINT items_name_key DO UPDATE SET score = items.score + 1",
+			"INSERT INTO test_repo_items (name) VALUES ($1) ON CONFLICT ON CONSTRAINT items_name_key DO UPDATE SET score = test_repo_items.score + 1",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -51,7 +51,7 @@ func TestInsertBuildsConflictActions(t *testing.T) {
 }
 
 func TestInsertRejectsIncompleteOrConflictingConflictClauses(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	for name, query := range map[string]*InsertQuery[testItem]{
 		"target without action":   repo.Insert().Set("name", "a").OnConflict("name"),
 		"update without target":   repo.Insert().Set("name", "a").DoUpdate(func(update *ConflictUpdate) { update.SetExcluded("name") }),
@@ -82,7 +82,7 @@ func TestInsertConflictActionsAgainstPostgres(t *testing.T) {
 			t.Errorf("drop index: %v", err)
 		}
 	})
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 
 	first, err := repo.Insert().Set("name", "a").Set("score", 1).Returning().One(ctx)
 	if err != nil || first.ID == 0 || first.Score != 1 {

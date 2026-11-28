@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/0x626f/pgxext"
-	"github.com/0x626f/pgxext/migration"
 	"github.com/0x626f/pgxext/timescaledb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -642,7 +641,7 @@ CREATE TABLE `+integrationSchema+`.observations (
 		t.Fatalf("drop directly applied hypertable: %v", err)
 	}
 
-	// Generated modern DDL is accepted by the repository's transactional migrator.
+	// Generated modern DDL is accepted inside a migration transaction.
 	migrationRelation := timescaledb.Relation{Schema: integrationSchema, Name: "migration_observations"}
 	modern := timescaledb.NewHypertableTable(
 		migrationRelation,
@@ -653,21 +652,22 @@ CREATE TABLE `+integrationSchema+`.observations (
 	if err != nil {
 		t.Fatalf("modern BuildSQL: %v", err)
 	}
-	const migrationName = "pgxext_timescaledb_integration_modern_hypertable"
-	_, _ = db.Exec(ctx, `DELETE FROM migrations WHERE name = $1`, migrationName)
-	migrator := migration.NewMigrator(ctx, db)
-	set := migration.MigrationSet{{
-		Name: migrationName, UpQuery: upSQL,
-		DownQuery: `DROP TABLE ` + integrationSchema + `.migration_observations`,
-	}}
-	if err := migrator.Up(set); err != nil {
-		t.Fatalf("migrator Up generated DDL: %v", err)
+	tx, err := db.NewTransaction(ctx)
+	if err != nil {
+		t.Fatalf("begin migration transaction: %v", err)
+	}
+	if _, err := tx.Exec(ctx, upSQL); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("generated DDL in a transaction: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit generated DDL: %v", err)
 	}
 	if ok, err := timescaledb.IsHypertable(ctx, db, migrationRelation); err != nil || !ok {
 		t.Fatalf("generated migration hypertable = %v, %v", ok, err)
 	}
-	if err := migrator.Down(set); err != nil {
-		t.Fatalf("migrator Down generated DDL: %v", err)
+	if _, err := db.Exec(ctx, `DROP TABLE `+integrationSchema+`.migration_observations`); err != nil {
+		t.Fatalf("drop generated hypertable: %v", err)
 	}
 	if err := aggregate.Drop(ctx, db, false); err != nil {
 		t.Fatalf("drop continuous aggregate: %v", err)

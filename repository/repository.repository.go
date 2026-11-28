@@ -12,19 +12,31 @@ import (
 // Property is a column name.
 type Property = string
 
-// Repository builds queries for a table.
-type Repository[T any] struct {
+// Repository builds queries for the table of an entity.
+type Repository[T IEntity] struct {
 	DataSource  *pgxext.DataSource
 	table       string
 	properties  []Property
 	propertySet map[string]struct{}
 	fields      map[Property][]int
+	err         error
 }
 
-// NewRepository creates a Repository.
-func NewRepository[T any](source *pgxext.DataSource, table string) *Repository[T] {
-	var zero T
-	t := reflect.TypeOf(zero)
+// NewRepository creates the Repository of T's table, addressed by T's Schema
+// and Table unless WithSchema overrides the schema. An invalid address is
+// returned by every statement the repository builds.
+func NewRepository[T IEntity](source *pgxext.DataSource, options ...Option) *Repository[T] {
+	var settings repositoryOptions
+	for _, option := range options {
+		option(&settings)
+	}
+	entity := newEntity[T]()
+	schema := entity.Schema()
+	if settings.hasSchema {
+		schema = settings.schema
+	}
+
+	t := reflect.TypeFor[T]()
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -35,11 +47,17 @@ func NewRepository[T any](source *pgxext.DataSource, table string) *Repository[T
 	}
 	return &Repository[T]{
 		DataSource:  source,
-		table:       table,
+		table:       QualifiedName(schema, entity.Table()),
 		properties:  props,
 		propertySet: set,
 		fields:      inspectFields(t),
+		err:         ValidateAddress(schema, entity.Table()),
 	}
+}
+
+// Name returns the table the repository queries, qualified by its schema.
+func (repository *Repository[T]) Name() string {
+	return repository.table
 }
 
 // Select starts a SELECT query.
@@ -62,8 +80,12 @@ func (repository *Repository[T]) Delete() *DeleteQuery[T] {
 	return &DeleteQuery[T]{repo: repository}
 }
 
-// validateProperties validates mapped columns.
+// validateProperties validates mapped columns. Every statement validates its
+// properties before building, so it also reports an invalid table address.
 func (repository *Repository[T]) validateProperties(props []Property) error {
+	if repository.err != nil {
+		return repository.err
+	}
 	for _, p := range props {
 		if strings.Contains(p, ".") {
 			if !isQualifiedProperty(p) {

@@ -325,9 +325,9 @@ Policy replacement and drift reconciliation open and commit their own pgx
 transaction through the data source so removal and re-creation stay atomic.
 They do not accept a caller-owned `pgx.Tx`.
 
-Builders return migration-safe SQL. Use that string as an existing
-`migration.Migration.UpQuery`; the application supplies a rollback appropriate
-for its own table and data.
+Builders return migration-safe SQL. Run that string in the application's own
+migration transaction, after `migration.Migrator.Up` has created the table; the
+application supplies a rollback appropriate for its own table and data.
 
 Typed inspection uses documented public views:
 

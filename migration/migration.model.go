@@ -1,0 +1,297 @@
+package migration
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/0x626f/pgxext/repository"
+)
+
+// maxIdentifier is PostgreSQL's identifier length (NAMEDATALEN - 1).
+const maxIdentifier = 63
+
+// tableModel is the table an entity describes.
+type tableModel struct {
+	schema  string
+	table   string
+	columns []columnModel
+}
+
+// columnModel is one column: its db name, type, nullability, default and
+// single-column constraints.
+type columnModel struct {
+	name       string
+	sqlType    string
+	enum       *enumModel
+	notNull    bool
+	defaultSQL string
+	identity   bool
+	primary    bool
+	unique     bool
+	check      string
+	references *reference
+	was        string
+	// force applies a lossy type change with an explicit cast instead of
+	// refusing it.
+	force bool
+}
+
+// enumModel is an enum type declared by a type:<name>[…] option, created in
+// the schema of the entity that declares it.
+type enumModel struct {
+	schema string
+	name   string
+	labels []string
+}
+
+// reference is the target of a FOREIGN KEY.
+type reference struct {
+	table    string
+	column   string
+	onDelete string
+	onUpdate string
+}
+
+// constraintModel is a named table constraint.
+type constraintModel struct {
+	name string
+	// kind is the pg_constraint contype: p, u, c or f.
+	kind       string
+	definition string
+}
+
+// newTableModel maps entity to its table. A nil pointer entity maps its type.
+func newTableModel(entity repository.IEntity) (tableModel, error) {
+	if entity == nil {
+		return tableModel{}, fmt.Errorf("%w: nil entity", ErrInvalidEntity)
+	}
+	entityType := reflect.TypeOf(entity)
+	value := reflect.ValueOf(entity)
+	if entityType.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			entity = reflect.New(entityType.Elem()).Interface().(repository.IEntity)
+		}
+		entityType = entityType.Elem()
+	}
+	if entityType.Kind() != reflect.Struct {
+		return tableModel{}, fmt.Errorf("%w: %s is not a struct", ErrInvalidEntity, entityType)
+	}
+
+	model := tableModel{schema: entity.Schema(), table: entity.Table()}
+	if err := repository.ValidateAddress(model.schema, model.table); err != nil {
+		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, entityType, err)
+	}
+	// PostgreSQL folds the unquoted names the migrator writes to lowercase,
+	// so only lowercase names compare equal to the catalog.
+	if !identifierPattern.MatchString(model.table) || model.schema != "" && !identifierPattern.MatchString(model.schema) {
+		return tableModel{}, fmt.Errorf("%w: %s: schema %q and table %q must be lowercase identifiers", ErrInvalidEntity, entityType, model.schema, model.table)
+	}
+	if err := model.collectColumns(entityType); err != nil {
+		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
+	}
+	return model, nil
+}
+
+// name returns the table qualified by its schema.
+func (model tableModel) name() string {
+	return repository.QualifiedName(model.schema, model.table)
+}
+
+// collectColumns maps the fields of entityType by the repository's rules: db
+// names a column, "-" skips a field, an untagged exported field uses its name
+// and anonymous embedded structs contribute their fields.
+func (model *tableModel) collectColumns(entityType reflect.Type) error {
+	for field := range entityType.Fields() {
+		if field.PkgPath != "" && !field.Anonymous {
+			continue
+		}
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			if err := model.collectColumns(field.Type); err != nil {
+				return err
+			}
+			continue
+		}
+		name, tagged := field.Tag.Lookup("db")
+		if tagged {
+			name, _, _ = strings.Cut(name, ",")
+		}
+		if name == "-" {
+			continue
+		}
+		if !tagged || name == "" {
+			name = field.Name
+		}
+		column, err := model.newColumn(name, field)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(model.columns, func(existing columnModel) bool { return existing.name == column.name }) {
+			return fmt.Errorf("column %q is mapped twice", column.name)
+		}
+		model.columns = append(model.columns, column)
+	}
+	return nil
+}
+
+func (model *tableModel) newColumn(name string, field reflect.StructField) (columnModel, error) {
+	if !identifierPattern.MatchString(name) {
+		return columnModel{}, fmt.Errorf("column %q of field %s is not a lowercase identifier; set its db tag", name, field.Name)
+	}
+	tag, err := parseTag(field.Tag.Get(TagName))
+	if err != nil {
+		return columnModel{}, fmt.Errorf("field %s: %w", field.Name, err)
+	}
+	column := columnModel{
+		name:       name,
+		sqlType:    tag.sqlType,
+		defaultSQL: tag.defaultSQL,
+		identity:   tag.identity,
+		primary:    tag.primary,
+		unique:     tag.unique,
+		check:      tag.check,
+		references: tag.references,
+		was:        tag.was,
+		force:      tag.force,
+	}
+	// An unqualified referenced table is in the entity's schema.
+	if column.references != nil && model.schema != "" && !strings.Contains(column.references.table, ".") {
+		qualified := *column.references
+		qualified.table = model.schema + "." + qualified.table
+		column.references = &qualified
+	}
+	inferred, nullable, inferErr := inferType(field.Type)
+	switch {
+	case tag.enum != nil:
+		enum := *tag.enum
+		enum.schema = model.schema
+		column.enum = &enum
+		column.sqlType = enum.qualifiedName()
+	case column.sqlType == "":
+		if inferErr != nil {
+			return columnModel{}, fmt.Errorf("field %s: %w", field.Name, inferErr)
+		}
+		column.sqlType = inferred
+	}
+	column.notNull = !nullable
+	switch {
+	case tag.nullable:
+		column.notNull = false
+	case tag.notNull, tag.primary:
+		column.notNull = true
+	}
+	return column, nil
+}
+
+// enums returns the enum types the table's columns declare.
+func (model tableModel) enums() []enumModel {
+	var enums []enumModel
+	for _, column := range model.columns {
+		if column.enum != nil {
+			enums = append(enums, *column.enum)
+		}
+	}
+	return enums
+}
+
+// constraints returns the table's constraints, named as PostgreSQL names
+// them by default: the primary key over every pk column in field order, then
+// each column's UNIQUE, CHECK and FOREIGN KEY constraints.
+func (model tableModel) constraints() []constraintModel {
+	var constraints []constraintModel
+	var primary []string
+	for _, column := range model.columns {
+		if column.primary {
+			primary = append(primary, column.name)
+		}
+	}
+	if len(primary) > 0 {
+		constraints = append(constraints, constraintModel{
+			name:       constraintName(model.table, "", "pkey"),
+			kind:       "p",
+			definition: "PRIMARY KEY (" + strings.Join(primary, ", ") + ")",
+		})
+	}
+	for _, column := range model.columns {
+		if column.unique {
+			constraints = append(constraints, constraintModel{
+				name:       constraintName(model.table, column.name, "key"),
+				kind:       "u",
+				definition: "UNIQUE (" + column.name + ")",
+			})
+		}
+		if column.check != "" {
+			constraints = append(constraints, constraintModel{
+				name:       constraintName(model.table, column.name, "check"),
+				kind:       "c",
+				definition: "CHECK (" + column.check + ")",
+			})
+		}
+		if column.references != nil {
+			constraints = append(constraints, constraintModel{
+				name:       constraintName(model.table, column.name, "fkey"),
+				kind:       "f",
+				definition: column.references.definition(column.name, column.references.table),
+			})
+		}
+	}
+	return constraints
+}
+
+// constraintName returns table_column_suffix (table_suffix without a column),
+// truncated to the identifier length.
+func constraintName(table, column, suffix string) string {
+	name := table + "_" + suffix
+	if column != "" {
+		name = table + "_" + column + "_" + suffix
+	}
+	return name[:min(len(name), maxIdentifier)]
+}
+
+// definition renders the FOREIGN KEY of column with the referenced table
+// written as target, in the form pg_get_constraintdef returns.
+func (target reference) definition(column, table string) string {
+	definition := "FOREIGN KEY (" + column + ") REFERENCES " + table + "(" + target.column + ")"
+	if target.onUpdate != "" && target.onUpdate != "NO ACTION" {
+		definition += " ON UPDATE " + target.onUpdate
+	}
+	if target.onDelete != "" && target.onDelete != "NO ACTION" {
+		definition += " ON DELETE " + target.onDelete
+	}
+	return definition
+}
+
+// definition renders the column for CREATE TABLE and ADD COLUMN.
+func (column columnModel) definition() string {
+	definition := column.name + " " + column.sqlType
+	if column.identity {
+		definition += " GENERATED BY DEFAULT AS IDENTITY"
+	}
+	if column.notNull {
+		definition += " NOT NULL"
+	}
+	if column.defaultSQL != "" {
+		definition += " DEFAULT " + column.defaultSQL
+	}
+	return definition
+}
+
+// qualifiedName returns the enum type qualified by its schema.
+func (enum enumModel) qualifiedName() string {
+	return repository.QualifiedName(enum.schema, enum.name)
+}
+
+// labelsSQL renders the labels as a list of string literals.
+func (enum enumModel) labelsSQL() string {
+	literals := make([]string, len(enum.labels))
+	for index, label := range enum.labels {
+		literals[index] = quoteLiteral(label)
+	}
+	return strings.Join(literals, ", ")
+}
+
+// quoteLiteral renders value as a SQL string literal.
+func quoteLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}

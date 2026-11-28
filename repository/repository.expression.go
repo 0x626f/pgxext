@@ -2,6 +2,7 @@ package repository
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -131,19 +132,13 @@ func expressionProperties(values ...any) []Property {
 	return properties
 }
 
-// isSQLType reports whether sqlType looks like a type name: uuid, text[],
-// numeric(78, 0), timestamp with time zone, schema.type.
+// sqlTypePattern is the grammar of a type name: words, optionally schema
+// qualified, with an optional (n) or (n, m) modifier, trailing words and array
+// dimensions: uuid, text[], numeric(78, 0), timestamp(3) with time zone,
+// schema.type. Modifiers take only digits, so no other SQL can follow.
+var sqlTypePattern = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?( [a-z_][a-z0-9_]*)*(\(\d+( ?, ?\d+)?\))?( [a-z_][a-z0-9_]*)*(\[\d*\])*$`)
+
+// isSQLType reports whether sqlType is a type name by sqlTypePattern.
 func isSQLType(sqlType string) bool {
-	if sqlType == "" {
-		return false
-	}
-	for index, character := range sqlType {
-		switch {
-		case character >= 'a' && character <= 'z', character >= 'A' && character <= 'Z', character == '_':
-		case index > 0 && (character >= '0' && character <= '9' || strings.ContainsRune(" .[](),", character)):
-		default:
-			return false
-		}
-	}
-	return true
+	return sqlTypePattern.MatchString(sqlType)
 }

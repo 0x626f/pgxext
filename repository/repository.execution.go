@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/0x626f/pgxext"
 	"github.com/jackc/pgx/v5"
@@ -106,7 +107,7 @@ func newSession(source *pgxext.DataSource, tx []pgx.Tx) (session, error) {
 		}
 		return session{source: source}, nil
 	case 1:
-		if tx[0] == nil {
+		if isNil(tx[0]) {
 			return session{}, ErrNilTransaction
 		}
 		return session{tx: tx[0]}, nil
@@ -134,4 +135,14 @@ func (session session) queryRow(ctx context.Context, sql string, args ...any) (p
 		return session.tx.QueryRow(ctx, sql, args...), nil
 	}
 	return session.source.QueryRow(ctx, sql, args...)
+}
+
+// isNil reports whether tx is nil, including a typed nil pointer such as
+// (*pgxpool.Tx)(nil), which would panic on its first call.
+func isNil(tx pgx.Tx) bool {
+	if tx == nil {
+		return true
+	}
+	value := reflect.ValueOf(tx)
+	return value.Kind() == reflect.Pointer && value.IsNil()
 }

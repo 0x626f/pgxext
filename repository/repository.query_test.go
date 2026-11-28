@@ -22,11 +22,17 @@ type testItem struct {
 	Category string `db:"category"`
 }
 
+func (testItem) Table() string  { return "test_repo_items" }
+func (testItem) Schema() string { return "" }
+
 // testTag maps to the test_repo_tags table used in JOIN tests.
 type testTag struct {
 	ID    int    `db:"id"`
 	Label string `db:"label"`
 }
+
+func (testTag) Table() string  { return "test_repo_tags" }
+func (testTag) Schema() string { return "" }
 
 const createItems = `
 CREATE TABLE IF NOT EXISTS test_repo_items (
@@ -170,7 +176,7 @@ func TestBuildWhereSQL_EmptyNotInDoesNotAppendArgs(t *testing.T) {
 }
 
 func TestSelect_BuildSelectSQL_ValidatesWhereProperty(t *testing.T) {
-	repo := NewRepository[testItem](nil, "test_repo_items")
+	repo := NewRepository[testItem](nil)
 	_, _, err := repo.Select().Where("nonexistent", Equals, "x").buildSelectSQL(0)
 	if err == nil {
 		t.Fatal("expected error for unknown WHERE property, got nil")
@@ -178,7 +184,7 @@ func TestSelect_BuildSelectSQL_ValidatesWhereProperty(t *testing.T) {
 }
 
 func TestSelect_BuildSelectSQL_ValidatesOrderByProperty(t *testing.T) {
-	repo := NewRepository[testItem](nil, "test_repo_items")
+	repo := NewRepository[testItem](nil)
 	_, _, err := repo.Select().OrderBy("nonexistent", ASC).buildSelectSQL(0)
 	if err == nil {
 		t.Fatal("expected error for unknown ORDER BY property, got nil")
@@ -192,7 +198,7 @@ func TestSelect_AllRows(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "a")
 	insertItem(t, ds, "beta", 20, "b")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -206,7 +212,7 @@ func TestSelect_EmptyTable(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -223,7 +229,7 @@ func TestSelect_WhereEq(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "x")
 	insertItem(t, ds, "beta", 20, "y")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("name", Equals, "alpha").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -241,7 +247,7 @@ func TestSelect_MultipleWheres(t *testing.T) {
 	insertItem(t, ds, "alpha", 20, "y")
 	insertItem(t, ds, "beta", 10, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		Where("name", Equals, "alpha").
 		Where("score", Equals, 10).
@@ -262,7 +268,7 @@ func TestSelect_OrWhere(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "y")
 	insertItem(t, ds, "gamma", 30, "z")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WHERE name = 'alpha' OR name = 'gamma'
 	rows, err := repo.Select().
 		Where("name", Equals, "alpha").
@@ -284,7 +290,7 @@ func TestSelect_OrWhereWithAnd(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "y")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WHERE (name = 'alpha' OR name = 'gamma') AND category = 'x'
 	rows, err := repo.Select().
 		Where("name", Equals, "alpha").
@@ -312,7 +318,7 @@ func TestSelect_WhereIn(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "y")
 	insertItem(t, ds, "gamma", 30, "z")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		Where("name", In, "alpha", "gamma").
 		Execute(context.Background())
@@ -330,7 +336,7 @@ func TestSelect_WhereIsNull(t *testing.T) {
 	// category has a DEFAULT '' so it's never NULL in this schema; use score
 	// comparison instead to exercise IsNull path indirectly via a nullable view.
 	// We simply verify the query builds and runs without error.
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Select().Where("category", IsNull).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute with IsNull: %v", err)
@@ -345,7 +351,7 @@ func TestSelect_OrderByAsc(t *testing.T) {
 	insertItem(t, ds, "a", 10, "x")
 	insertItem(t, ds, "b", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().OrderBy("score", ASC).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -362,7 +368,7 @@ func TestSelect_OrderByDesc(t *testing.T) {
 	insertItem(t, ds, "a", 10, "x")
 	insertItem(t, ds, "b", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().OrderBy("score", DESC).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -380,7 +386,7 @@ func TestSelect_Limit(t *testing.T) {
 		insertItem(t, ds, "item", i, "x")
 	}
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Limit(3).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -400,7 +406,7 @@ func TestSelect_WhereOnJoinedTable(t *testing.T) {
 	insertItem(t, ds, "other", 5, "rust")
 	insertTag(t, ds, "go")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		Join("test_repo_tags", "test_repo_items.category", Equals, "test_repo_tags.label").
 		Where("test_repo_tags.label", Equals, "go").
@@ -421,7 +427,7 @@ func TestSelect_LeftJoin(t *testing.T) {
 	insertItem(t, ds, "no-tag", 2, "python")
 	insertTag(t, ds, "go")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		LeftJoin("test_repo_tags", "test_repo_items.category", Equals, "test_repo_tags.label").
 		Execute(context.Background())
@@ -442,7 +448,7 @@ func TestInsert_SingleRow(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Insert().
 		Set("name", "alice").Set("score", 42).Set("category", "eng").
 		Execute(context.Background())
@@ -458,7 +464,7 @@ func TestInsert_RowReadBack(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	if _, err := repo.Insert().
 		Set("name", "bob").Set("score", 7).Set("category", "ops").
 		Execute(context.Background()); err != nil {
@@ -478,7 +484,7 @@ func TestInsert_MultipleRows(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	for i, name := range []string{"x", "y", "z"} {
 		if _, err := repo.Insert().Set("name", name).Set("score", i).Execute(context.Background()); err != nil {
 			t.Fatalf("Insert %q: %v", name, err)
@@ -504,7 +510,7 @@ func TestUpdate_SetOneColumn(t *testing.T) {
 
 	insertItem(t, ds, "target", 0, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Update().
 		Set("score", 99).
 		Where("name", Equals, "target").
@@ -528,7 +534,7 @@ func TestUpdate_SetMultipleColumns(t *testing.T) {
 
 	insertItem(t, ds, "multi", 1, "old")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Update().
 		Set("score", 55).
 		Set("category", "new").
@@ -548,7 +554,7 @@ func TestUpdate_NoMatchingRows(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Update().
 		Set("score", 1).
 		Where("name", Equals, "ghost").
@@ -565,7 +571,7 @@ func TestUpdate_NoSetClausesError(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Update().Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected error for UPDATE with no SET clauses, got nil")
@@ -576,7 +582,7 @@ func TestUpdate_InvalidProperty(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Update().Set("nonexistent", 1).Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected error for unknown property, got nil")
@@ -584,7 +590,7 @@ func TestUpdate_InvalidProperty(t *testing.T) {
 }
 
 func TestUpdate_InvalidWhereProperty(t *testing.T) {
-	repo := NewRepository[testItem](nil, "test_repo_items")
+	repo := NewRepository[testItem](nil)
 	_, err := repo.Update().
 		Set("name", "x").
 		Where("nonexistent", Equals, "y").
@@ -601,7 +607,7 @@ func TestUpdate_NoWhereUpdatesAll(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Update().Set("category", "updated").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -619,7 +625,7 @@ func TestUpdate_OrWhere(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "x")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// UPDATE … SET category='y' WHERE name='alpha' OR name='gamma'
 	affected, err := repo.Update().
 		Set("category", "y").
@@ -652,7 +658,7 @@ func TestUpdate_OrWhereWithAnd(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "keep")
 	insertItem(t, ds, "gamma", 30, "keep")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WHERE (name='alpha' OR name='gamma') AND score > 15  → only gamma matches
 	affected, err := repo.Update().
 		Set("category", "changed").
@@ -684,7 +690,7 @@ func TestDelete_WithWhere(t *testing.T) {
 	insertItem(t, ds, "keep", 1, "x")
 	insertItem(t, ds, "remove", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Delete().Where("name", Equals, "remove").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -700,7 +706,7 @@ func TestDelete_WithWhere(t *testing.T) {
 }
 
 func TestDelete_InvalidWhereProperty(t *testing.T) {
-	repo := NewRepository[testItem](nil, "test_repo_items")
+	repo := NewRepository[testItem](nil)
 	_, err := repo.Delete().Where("nonexistent", Equals, "x").Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected error for unknown WHERE property, got nil")
@@ -714,7 +720,7 @@ func TestDelete_NoWhere_DeletesAll(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Delete().Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -730,7 +736,7 @@ func TestDelete_NoMatchingRows(t *testing.T) {
 
 	insertItem(t, ds, "real", 1, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Delete().Where("name", Equals, "ghost").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -744,7 +750,7 @@ func TestDelete_EmptyTable(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Delete().Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -762,7 +768,7 @@ func TestDelete_WhereIn(t *testing.T) {
 	insertItem(t, ds, "b", 2, "x")
 	insertItem(t, ds, "c", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	affected, err := repo.Delete().
 		Where("name", In, "a", "c").
 		Execute(context.Background())
@@ -787,7 +793,7 @@ func TestDelete_OrWhere(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "x")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// DELETE … WHERE name='alpha' OR name='gamma'
 	affected, err := repo.Delete().
 		Where("name", Equals, "alpha").
@@ -814,7 +820,7 @@ func TestDelete_OrWhereWithAnd(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "keep")
 	insertItem(t, ds, "gamma", 30, "remove")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WHERE (name='alpha' OR name='gamma') AND category='remove' → only gamma
 	affected, err := repo.Delete().
 		Where("name", Equals, "alpha").
@@ -848,7 +854,7 @@ func TestDelete_MultipleOrGroups(t *testing.T) {
 	insertItem(t, ds, "gamma", 30, "a")
 	insertItem(t, ds, "delta", 40, "b")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WHERE (name='alpha' OR name='beta') AND (category='a' OR category='b')
 	// All four rows match, but only alpha+gamma have category 'a' and
 	// only beta+delta have category 'b'; combined the AND of two OR groups
@@ -886,7 +892,7 @@ func TestSelect_WhereGt(t *testing.T) {
 	insertItem(t, ds, "mid", 10, "x")
 	insertItem(t, ds, "high", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("score", Greater, 5).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -904,7 +910,7 @@ func TestSelect_WhereLt(t *testing.T) {
 	insertItem(t, ds, "b", 5, "x")
 	insertItem(t, ds, "c", 10, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("score", Less, 5).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -922,7 +928,7 @@ func TestSelect_WhereGte(t *testing.T) {
 	insertItem(t, ds, "b", 10, "x")
 	insertItem(t, ds, "c", 15, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("score", GreaterOrEqual, 10).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -940,7 +946,7 @@ func TestSelect_WhereLte(t *testing.T) {
 	insertItem(t, ds, "b", 10, "x")
 	insertItem(t, ds, "c", 15, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("score", LessOrEqual, 10).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -957,7 +963,7 @@ func TestSelect_WhereNotEq(t *testing.T) {
 	insertItem(t, ds, "alpha", 1, "x")
 	insertItem(t, ds, "beta", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("name", NotEquals, "alpha").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -975,7 +981,7 @@ func TestSelect_WhereLike(t *testing.T) {
 	insertItem(t, ds, "foobaz", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("name", Like, "foo%").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -993,7 +999,7 @@ func TestSelect_WhereILike(t *testing.T) {
 	insertItem(t, ds, "foobar", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("name", ILike, "foo%").Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -1011,7 +1017,7 @@ func TestSelect_WhereNotIn(t *testing.T) {
 	insertItem(t, ds, "b", 2, "x")
 	insertItem(t, ds, "c", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		Where("name", NotIn, "a", "c").
 		Execute(context.Background())
@@ -1029,7 +1035,7 @@ func TestSelect_WhereIsNotNull(t *testing.T) {
 
 	insertItem(t, ds, "present", 1, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().Where("name", IsNotNull).Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -1047,7 +1053,7 @@ func TestSelect_WhereRegexMatch(t *testing.T) {
 	insertItem(t, ds, "FooBar", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// ~ is case-sensitive: only "foobar" matches
 	rows, err := repo.Select().Where("name", RegexMatch, "^foo").Execute(context.Background())
 	if err != nil {
@@ -1066,7 +1072,7 @@ func TestSelect_WhereRegexIMatch(t *testing.T) {
 	insertItem(t, ds, "FooBar", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// ~* is case-insensitive: both "foobar" and "FooBar" match
 	rows, err := repo.Select().Where("name", RegexIMatch, "^foo").Execute(context.Background())
 	if err != nil {
@@ -1084,7 +1090,7 @@ func TestSelect_WhereNotRegexMatch(t *testing.T) {
 	insertItem(t, ds, "foobar", 1, "x")
 	insertItem(t, ds, "other", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// !~ excludes matching rows (case-sensitive)
 	rows, err := repo.Select().Where("name", NotRegexMatch, "^foo").Execute(context.Background())
 	if err != nil {
@@ -1103,7 +1109,7 @@ func TestSelect_WhereNotRegexIMatch(t *testing.T) {
 	insertItem(t, ds, "FooBar", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// !~* excludes matching rows (case-insensitive): only "other" survives
 	rows, err := repo.Select().Where("name", NotRegexIMatch, "^foo").Execute(context.Background())
 	if err != nil {
@@ -1122,7 +1128,7 @@ func TestSelect_WhereSimilarTo(t *testing.T) {
 	insertItem(t, ds, "foobaz", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// SIMILAR TO uses SQL regex syntax: foo(bar|baz) matches both foo-prefixed names
 	rows, err := repo.Select().Where("name", SimilarTo, "foo(bar|baz)").Execute(context.Background())
 	if err != nil {
@@ -1141,7 +1147,7 @@ func TestSelect_WhereNotSimilarTo(t *testing.T) {
 	insertItem(t, ds, "foobaz", 2, "x")
 	insertItem(t, ds, "other", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// NOT SIMILAR TO: only "other" does not match
 	rows, err := repo.Select().Where("name", NotSimilarTo, "foo(bar|baz)").Execute(context.Background())
 	if err != nil {
@@ -1161,7 +1167,7 @@ func TestSelect_AliasedJoin(t *testing.T) {
 	insertTag(t, ds, "go")
 	insertTag(t, ds, "rust")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	rows, err := repo.Select().
 		Join("test_repo_tags", "test_repo_items.category", Equals, "t1.label", "t1").
 		Where("t1.label", Equals, "go").
@@ -1182,7 +1188,7 @@ func TestInsert_NoSetsError(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Insert().Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected error for INSERT with no columns, got nil")
@@ -1193,7 +1199,7 @@ func TestInsert_InvalidProperty(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Insert().Set("nonexistent", "x").Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected error for unknown property, got nil")
@@ -1204,7 +1210,7 @@ func TestInsert_DuplicateColumns(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Insert().
 		Set("name", "first").Set("name", "second").
 		Execute(context.Background())
@@ -1230,7 +1236,7 @@ func TestInsert_UpdateOnConflict_Updates(t *testing.T) {
 		ds.Exec(context.Background(), "DROP INDEX IF EXISTS uq_test_repo_items_name") //nolint:errcheck
 	})
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// First insert.
 	if _, err := repo.Insert().
 		Set("name", "alice").Set("score", 10).Set("category", "eng").
@@ -1269,7 +1275,7 @@ func TestInsert_UpdateOnConflict_NoConflict(t *testing.T) {
 		ds.Exec(context.Background(), "DROP INDEX IF EXISTS uq_test_repo_items_name") //nolint:errcheck
 	})
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// No prior row — insert should succeed normally.
 	affected, err := repo.Insert().
 		Set("name", "bob").Set("score", 5).Set("category", "eng").
@@ -1287,7 +1293,7 @@ func TestInsert_UpdateOnConflict_InvalidConflictCol(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Insert().
 		Set("name", "x").
 		UpdateOnConflict([]Property{"nonexistent"}, "score").
@@ -1301,7 +1307,7 @@ func TestInsert_UpdateOnConflict_InvalidUpdateCol(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	_, err := repo.Insert().
 		Set("name", "x").
 		UpdateOnConflict([]Property{"name"}, "nonexistent").
@@ -1319,7 +1325,7 @@ func TestCount_EmptyTable(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().Count(context.Background())
 	if err != nil {
 		t.Fatalf("Count: %v", err)
@@ -1337,7 +1343,7 @@ func TestCount_AllRows(t *testing.T) {
 	insertItem(t, ds, "b", 2, "x")
 	insertItem(t, ds, "c", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().Count(context.Background())
 	if err != nil {
 		t.Fatalf("Count: %v", err)
@@ -1355,7 +1361,7 @@ func TestCount_WithWhere(t *testing.T) {
 	insertItem(t, ds, "b", 2, "ops")
 	insertItem(t, ds, "c", 3, "eng")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().Where("category", Equals, "eng").Count(context.Background())
 	if err != nil {
 		t.Fatalf("Count: %v", err)
@@ -1373,7 +1379,7 @@ func TestCount_WithMultipleWheres(t *testing.T) {
 	insertItem(t, ds, "b", 5, "eng")
 	insertItem(t, ds, "c", 10, "ops")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().
 		Where("category", Equals, "eng").
 		Where("score", GreaterOrEqual, 10).
@@ -1394,7 +1400,7 @@ func TestCount_WithWhereIn(t *testing.T) {
 	insertItem(t, ds, "b", 2, "x")
 	insertItem(t, ds, "c", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().
 		Where("name", In, "a", "c").
 		Count(context.Background())
@@ -1414,7 +1420,7 @@ func TestCount_WithJoin(t *testing.T) {
 	insertItem(t, ds, "unmatched", 2, "rust")
 	insertTag(t, ds, "go")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().
 		Join("test_repo_tags", "test_repo_items.category", Equals, "test_repo_tags.label").
 		Count(context.Background())
@@ -1434,7 +1440,7 @@ func TestCount_IgnoresOrderByAndLimit(t *testing.T) {
 		insertItem(t, ds, "item", i, "x")
 	}
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// OrderBy and Limit must not affect COUNT(*).
 	count, err := repo.Select().OrderBy("score", DESC).Limit(2).Count(context.Background())
 	if err != nil {
@@ -1453,7 +1459,7 @@ func TestExists_EmptyTable(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().Exists(context.Background())
 	if err != nil {
 		t.Fatalf("Exists: %v", err)
@@ -1469,7 +1475,7 @@ func TestExists_RowPresent(t *testing.T) {
 
 	insertItem(t, ds, "alpha", 10, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().Exists(context.Background())
 	if err != nil {
 		t.Fatalf("Exists: %v", err)
@@ -1486,7 +1492,7 @@ func TestExists_WithMatchingWhere(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "x")
 	insertItem(t, ds, "beta", 20, "y")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().Where("name", Equals, "alpha").Exists(context.Background())
 	if err != nil {
 		t.Fatalf("Exists: %v", err)
@@ -1502,7 +1508,7 @@ func TestExists_WithNonMatchingWhere(t *testing.T) {
 
 	insertItem(t, ds, "alpha", 10, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().Where("name", Equals, "ghost").Exists(context.Background())
 	if err != nil {
 		t.Fatalf("Exists: %v", err)
@@ -1519,7 +1525,7 @@ func TestExists_WithOrWhere(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "x")
 	insertItem(t, ds, "beta", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// Neither "ghost" nor "phantom" exist — should be false.
 	exists, err := repo.Select().
 		Where("name", Equals, "ghost").
@@ -1553,7 +1559,7 @@ func TestExists_WithJoin(t *testing.T) {
 	insertItem(t, ds, "unmatched", 2, "rust")
 	insertTag(t, ds, "go")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().
 		Join("test_repo_tags", "test_repo_items.category", Equals, "test_repo_tags.label").
 		Where("test_repo_tags.label", Equals, "go").
@@ -1573,7 +1579,7 @@ func TestExists_IgnoresOrderByAndLimit(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	exists, err := repo.Select().OrderBy("score", DESC).Limit(1).Exists(context.Background())
 	if err != nil {
 		t.Fatalf("Exists: %v", err)
@@ -1591,7 +1597,7 @@ func TestFirst_EmptyTable(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	row, err := repo.Select().First(context.Background())
 	if err != nil {
 		t.Fatalf("First: %v", err)
@@ -1607,7 +1613,7 @@ func TestFirst_SingleRow(t *testing.T) {
 
 	insertItem(t, ds, "only", 42, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	row, err := repo.Select().First(context.Background())
 	if err != nil {
 		t.Fatalf("First: %v", err)
@@ -1625,7 +1631,7 @@ func TestFirst_ReturnsOneOfMany(t *testing.T) {
 	insertItem(t, ds, "b", 2, "x")
 	insertItem(t, ds, "c", 3, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	row, err := repo.Select().First(context.Background())
 	if err != nil {
 		t.Fatalf("First: %v", err)
@@ -1642,7 +1648,7 @@ func TestFirst_WithWhere_Matches(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "x")
 	insertItem(t, ds, "beta", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	row, err := repo.Select().Where("name", Equals, "beta").First(context.Background())
 	if err != nil {
 		t.Fatalf("First: %v", err)
@@ -1658,7 +1664,7 @@ func TestFirst_WithWhere_NoMatch(t *testing.T) {
 
 	insertItem(t, ds, "alpha", 10, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	row, err := repo.Select().Where("name", Equals, "ghost").First(context.Background())
 	if err != nil {
 		t.Fatalf("First: %v", err)
@@ -1676,7 +1682,7 @@ func TestFirst_RespectsOrderBy(t *testing.T) {
 	insertItem(t, ds, "mid", 10, "x")
 	insertItem(t, ds, "high", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 
 	first, err := repo.Select().OrderBy("score", ASC).First(context.Background())
 	if err != nil {
@@ -1702,7 +1708,7 @@ func TestFirst_IgnoresLimit(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// Limit set by caller is overridden — First always uses LIMIT 1.
 	row, err := repo.Select().Limit(10).First(context.Background())
 	if err != nil {
@@ -1725,7 +1731,7 @@ func TestSelect_WithCTE(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "x")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// CTE is defined and referenced via a JOIN to filter rows.
 	rows, err := repo.Select().
 		With("hi", "SELECT id FROM test_repo_items WHERE score >= 20").
@@ -1752,7 +1758,7 @@ func TestSelect_WithMultipleCTEs(t *testing.T) {
 	insertItem(t, ds, "beta", 15, "b")
 	insertItem(t, ds, "gamma", 25, "a")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// Two CTEs chained as JOINs; intersection is "gamma" (category 'a', score > 10).
 	rows, err := repo.Select().
 		With("cat_a", "SELECT id FROM test_repo_items WHERE category = 'a'").
@@ -1775,7 +1781,7 @@ func TestSelect_WithRecursiveCTE(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// Recursive CTE generates a series; verify WITH RECURSIVE is accepted.
 	rows, err := repo.Select().
 		WithRecursive("series", "SELECT 1 AS n UNION ALL SELECT n+1 FROM series WHERE n < 3").
@@ -1796,7 +1802,7 @@ func TestSelect_WithCTE_Count(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "x")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	count, err := repo.Select().
 		With("hi", "SELECT id FROM test_repo_items WHERE score >= 20").
 		Join("hi", "test_repo_items.id", Equals, "hi.id").
@@ -1815,7 +1821,7 @@ func TestSelect_WithCTE_Exists(t *testing.T) {
 
 	insertItem(t, ds, "alpha", 5, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// CTE finds high-scorers; none exist → Exists must be false.
 	exists, err := repo.Select().
 		With("hi", "SELECT id FROM test_repo_items WHERE score >= 100").
@@ -1836,7 +1842,7 @@ func TestUpdate_WithCTE(t *testing.T) {
 	insertItem(t, ds, "alpha", 10, "x")
 	insertItem(t, ds, "beta", 20, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// CTE is defined alongside a plain WHERE; verifies CTE is emitted correctly.
 	affected, err := repo.Update().
 		With("targets", "SELECT name FROM test_repo_items WHERE score < 15").
@@ -1863,7 +1869,7 @@ func TestDelete_WithCTE(t *testing.T) {
 	insertItem(t, ds, "beta", 20, "x")
 	insertItem(t, ds, "gamma", 30, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// CTE defined alongside a plain WHERE; verifies CTE prefix is emitted.
 	affected, err := repo.Delete().
 		With("low", "SELECT id FROM test_repo_items WHERE score < 15").
@@ -1893,7 +1899,7 @@ func TestDelete_WithRecursiveCTE(t *testing.T) {
 	insertItem(t, ds, "a", 1, "x")
 	insertItem(t, ds, "b", 2, "x")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	// WITH RECURSIVE keyword must be emitted; DELETE targets one row by name.
 	affected, err := repo.Delete().
 		WithRecursive("ids", "SELECT id FROM test_repo_items WHERE name = 'a' UNION ALL SELECT id FROM test_repo_items WHERE name = 'b'").
@@ -1912,39 +1918,43 @@ func TestDelete_WithRecursiveCTE(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSelectBuildsProjectionOrderingPagingAndLocks(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	for name, test := range map[string]struct {
 		query *SelectQuery[testItem]
 		want  string
 	}{
 		"columns": {
 			repo.Select().Columns("id", "name"),
-			"SELECT id, name FROM items",
+			"SELECT id, name FROM test_repo_items",
 		},
 		"omit": {
 			repo.Select().Omit("score", "category"),
-			"SELECT id, name FROM items",
+			"SELECT id, name FROM test_repo_items",
 		},
 		"column expression": {
 			repo.Select().Columns("id").ColumnExpression("name", Raw("upper(name) || ?", "!")),
-			"SELECT id, upper(name) || $1 AS name FROM items",
+			"SELECT id, upper(name) || $1 AS name FROM test_repo_items",
+		},
+		"column expression replaces its property": {
+			repo.Select().ColumnExpression("score", Raw("score * ?", 10)),
+			"SELECT id, name, category, score * $1 AS score FROM test_repo_items",
 		},
 		"order by keys": {
 			repo.Select().OrderBy("score", DESC).OrderBy("id", ASC).Limit(5).Offset(10),
-			"SELECT id, name, score, category FROM items ORDER BY score DESC, id ASC LIMIT 5 OFFSET 10",
+			"SELECT id, name, score, category FROM test_repo_items ORDER BY score DESC, id ASC LIMIT 5 OFFSET 10",
 		},
 		"lock": {
 			repo.Select().Where("id", Equals, 1).ForUpdate(),
-			"SELECT id, name, score, category FROM items WHERE id = $1 FOR UPDATE",
+			"SELECT id, name, score, category FROM test_repo_items WHERE id = $1 FOR UPDATE",
 		},
 		"lock of skip locked": {
-			repo.Select().Join("tags", "items.category", Equals, "t.label", "t").
-				Columns("id").Limit(3).ForNoKeyUpdate().Of("items").SkipLocked(),
-			"SELECT items.id FROM items INNER JOIN tags AS t ON items.category = t.label LIMIT 3 FOR NO KEY UPDATE OF items SKIP LOCKED",
+			repo.Select().Join("tags", "test_repo_items.category", Equals, "t.label", "t").
+				Columns("id").Limit(3).ForNoKeyUpdate().Of("test_repo_items").SkipLocked(),
+			"SELECT test_repo_items.id FROM test_repo_items INNER JOIN tags AS t ON test_repo_items.category = t.label LIMIT 3 FOR NO KEY UPDATE OF test_repo_items SKIP LOCKED",
 		},
 		"share nowait": {
 			repo.Select().Columns("id").ForShare().NoWait(),
-			"SELECT id FROM items FOR SHARE NOWAIT",
+			"SELECT id FROM test_repo_items FOR SHARE NOWAIT",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1960,16 +1970,16 @@ func TestSelectBuildsProjectionOrderingPagingAndLocks(t *testing.T) {
 }
 
 func TestSelectRejectsInvalidProjectionLocksAndJoins(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	for name, query := range map[string]*SelectQuery[testItem]{
 		"unknown column":     repo.Select().Columns("missing"),
 		"unknown omit":       repo.Select().Omit("missing"),
 		"everything omitted": repo.Select().Columns("id").Omit("id"),
 		"invalid alias":      repo.Select().ColumnExpression("a b", Raw("1")),
 		"skip without lock":  repo.Select().SkipLocked(),
-		"invalid lock of":    repo.Select().ForUpdate().Of("items; DROP"),
-		"invalid join":       repo.Select().Join("tags", "items.category", Equals, "'x' OR TRUE"),
-		"invalid join alias": repo.Select().Join("tags", "items.category", Equals, "t.label", "t t"),
+		"invalid lock of":    repo.Select().ForUpdate().Of("test_repo_items; DROP"),
+		"invalid join":       repo.Select().Join("tags", "test_repo_items.category", Equals, "'x' OR TRUE"),
+		"invalid join alias": repo.Select().Join("tags", "test_repo_items.category", Equals, "t.label", "t t"),
 		"unknown order":      repo.Select().OrderBy("score", ASC).OrderBy("missing", ASC),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1986,7 +1996,7 @@ func TestSelectOmitLeavesOmittedFieldsZero(t *testing.T) {
 	ctx := t.Context()
 	insertItem(t, ds, "a", 7, "secret")
 
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 	item, err := repo.Select().Omit("category").One(ctx)
 	if err != nil {
 		t.Fatalf("One: %v", err)
@@ -2006,7 +2016,7 @@ func TestSelectSkipLockedSkipsRowsLockedByAnotherTransaction(t *testing.T) {
 	ctx := t.Context()
 	insertItem(t, ds, "first", 1, "x")
 	insertItem(t, ds, "second", 2, "x")
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 
 	holder, err := ds.NewTransaction(ctx)
 	if err != nil {
@@ -2034,7 +2044,7 @@ func TestSelectSkipLockedSkipsRowsLockedByAnotherTransaction(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInsertBuildsEntityRows(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	first := &testItem{ID: 9, Name: "a", Score: 1, Category: "x"}
 	second := &testItem{Name: "b", Score: 2, Category: "y"}
 
@@ -2042,7 +2052,7 @@ func TestInsertBuildsEntityRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	want := "INSERT INTO items (name, score, category) VALUES ($1, $2, upper($3)), ($4, $5, upper($6))" +
+	want := "INSERT INTO test_repo_items (name, score, category) VALUES ($1, $2, upper($3)), ($4, $5, upper($6))" +
 		" RETURNING id, name, score, category"
 	if sql != want {
 		t.Fatalf("sql = %q\nwant  %q", sql, want)
@@ -2058,15 +2068,20 @@ func TestInsertBuildsEntityRows(t *testing.T) {
 	}
 }
 
+type audit struct {
+	CreatedBy string `db:"created_by"`
+}
+
+type record struct {
+	audit
+	ID int `db:"id"`
+}
+
+func (record) Table() string  { return "records" }
+func (record) Schema() string { return "" }
+
 func TestInsertReadsEmbeddedEntityFields(t *testing.T) {
-	type audit struct {
-		CreatedBy string `db:"created_by"`
-	}
-	type record struct {
-		audit
-		ID int `db:"id"`
-	}
-	repo := NewRepository[record](nil, "records")
+	repo := NewRepository[record](nil)
 	_, args, err := repo.Insert().Entity(&record{audit: audit{CreatedBy: "owner"}, ID: 3}).Build()
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -2077,19 +2092,19 @@ func TestInsertReadsEmbeddedEntityFields(t *testing.T) {
 }
 
 func TestUpdateAndDeleteBuildFromAndReturning(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	sql, _, err := repo.Update().
 		Set("score", Raw("s.score")).
 		From("scores", "s").
-		WhereExpression(Raw("s.name = items.name")).
+		WhereExpression(Raw("s.name = test_repo_items.name")).
 		Returning("id", "score").
 		Build()
-	want := "UPDATE items SET score = s.score FROM scores AS s WHERE (s.name = items.name) RETURNING items.id, items.score"
+	want := "UPDATE test_repo_items SET score = s.score FROM scores AS s WHERE (s.name = test_repo_items.name) RETURNING test_repo_items.id, test_repo_items.score"
 	if err != nil || sql != want {
 		t.Fatalf("update = %q, %v\nwant     %q", sql, err, want)
 	}
 	sql, _, err = repo.Delete().Where("id", Equals, 1).Returning().Build()
-	if want := "DELETE FROM items WHERE id = $1 RETURNING id, name, score, category"; err != nil || sql != want {
+	if want := "DELETE FROM test_repo_items WHERE id = $1 RETURNING id, name, score, category"; err != nil || sql != want {
 		t.Fatalf("delete = %q, %v; want %q", sql, err, want)
 	}
 	if _, _, err := repo.Update().Set("name", "a").From("a; DROP").Build(); err == nil {
@@ -2104,7 +2119,7 @@ func TestEntityInsertAndReturningAgainstPostgres(t *testing.T) {
 	ds := integrationDS(t)
 	setupDB(t, ds)
 	ctx := t.Context()
-	repo := NewRepository[testItem](ds, "test_repo_items")
+	repo := NewRepository[testItem](ds)
 
 	tx, err := ds.NewTransaction(ctx)
 	if err != nil {

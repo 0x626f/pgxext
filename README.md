@@ -23,7 +23,7 @@
 
 - **Config** — fluent builder for connection settings, TLS, pool parameters, and runtime params.
 - **DataSource** — a `*pgxpool.Pool` wrapper exposing `Query`, `Exec`, `QueryRow`, transactions, and batch operations.
-- **Migration** — transactional SQL migration runner backed by a `migrations` table.
+- **Migration** — synchronizes tables with entity structs: creates, alters and drops tables, columns, enum types and constraints.
 - **Repository** — generic, type-safe query builder (SELECT / INSERT / UPDATE / DELETE) with JOIN and COUNT support, SQL expressions and per-call transactions.
 - **Notification** — trigger builder and LISTEN consumer for JSON PostgreSQL notifications.
 - **Functional** — builders for PostgreSQL views, materialized views, and functions.
@@ -59,23 +59,95 @@ health endpoints; `ds.Close()` closes the pool.
 
 ### Migrations
 
+The migrator synchronizes tables with entities (see `repository.IEntity`
+below). The `db` tag names a column; the optional `migrate` tag adds its
+properties and constraints, otherwise the SQL type is inferred from the Go
+type and only pointers, slices, maps and `pgtype` values are nullable. An
+entity without columns creates an empty table.
+
 ```go
-var schema = migration.MigrationSet{
-    {
-        Name:      "001_create_users",
-        UpQuery:   `CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL)`,
-        DownQuery: `DROP TABLE users`,
-    },
+type Account struct {
+    ID        int64     `db:"id"         migrate:"identity;pk"`
+    Login     string    `db:"login"      migrate:"unique;was:email"`
+    Status    string    `db:"status"     migrate:"type:status[ACTIVE,INACTIVE,BLOCKED];default:'ACTIVE'"`
+    Balance   string    `db:"balance"    migrate:"type:numeric(20,2);default:0;check:balance >= 0"`
+    Nickname  *string   `db:"nickname"`
+    CreatedAt time.Time `db:"created_at" migrate:"default:now()"`
 }
 
-m := migration.NewMigrator(ctx, ds)
-m.Up(schema)   // apply
-m.Down(schema) // revert
+func (Account) Table() string  { return "accounts" }
+func (Account) Schema() string { return "billing" }
+
+type Session struct {
+    ID        string `db:"id"         migrate:"type:uuid;pk;default:gen_random_uuid()"`
+    AccountID int64  `db:"account_id" migrate:"references:billing.accounts(id);on_delete:cascade"`
+}
+
+func (Session) Table() string  { return "sessions" }
+func (Session) Schema() string { return "billing" }
+
+migrator := migration.NewMigrator(ds, migration.WithSQLFile("migration.sql"))
+err := migrator.Up(ctx, Session{}, Account{})   // create or alter until the tables match
+plan, err := migrator.PlanUp(ctx, Account{})     // the same SQL, rolled back: plan.WriteFile(path)
+err = migrator.Down(ctx, Session{}, Account{})   // drop the tables and their unused enum types
 ```
+
+`migrate` options are separated by `;`: `type:<sql type>`,
+`type:<name>[A,B,…]` (an enum type in the entity's schema), `pk`, `null`,
+`notnull`, `unique`, `default:<sql>`, `check:<sql>`,
+`references:<table>(<column>)` with `on_delete:` / `on_update:`, `identity`,
+`was:<old column>`, and `soft` (the default) or `force` for type changes.
+
+**Type changes.** A change of type, length or precision is detected from the
+normalized type (`varchar(10)` to `varchar(20)`, `numeric(20,4)` to
+`numeric(20,2)`). With `soft`, a lossy change fails with `ErrLossyChange`
+before anything runs: a shorter `varchar`/`char`/`bit`, a smaller `numeric`
+scale or fewer integer digits, a narrower integer, floating point to an exact
+type or to `real`, fewer fractional seconds, a timestamp to a date or time, an
+interval to a time or to fewer fields, a time without its zone, or `inet` to
+`cidr`. Other changes run without `USING`, so PostgreSQL's assignment cast
+rejects a value that does not fit. Without an assignment cast, a string column
+(text to integer) falls back to an explicit cast, whose input rejects values it
+cannot parse; any other source (integer to boolean) needs `force`, because its
+explicit cast can alter values. With `force`, the change converts with an
+explicit cast, truncating strings and rounding numbers instead of failing (a
+numeric overflow still fails). A type
+change rewrites the table under an `ACCESS EXCLUSIVE` lock, and connections
+that prepared statements on the table must reconnect (`cached plan must not
+change result type`).
+
+`Up` runs in one transaction under an advisory lock. It creates missing
+schemas, enum types and tables, then renames, drops, adds and alters columns
+(type, default, nullability, identity) and replaces constraints until the
+catalog matches the entities. PostgreSQL normalizes the desired definitions
+through a temporary table, so an unchanged entity plans nothing. Enum labels
+are appended in place; removing or reordering labels, or using a new label in a
+default or check of the same run, recreates the type. Before any column
+changes, `Up` drops the constraints in the way across every table, foreign keys
+first: those no longer declared, those whose definition changes and those on a
+column whose type changes. It adds the declared ones back afterwards and
+restores foreign keys of tables outside the run as they were. Constraints are
+named the way PostgreSQL names them (`accounts_pkey`, `accounts_login_key`,
+`accounts_balance_check`, `sessions_account_id_fkey`), and foreign keys are
+added once every table exists, so entities can be passed in any order. An
+unqualified `references` table is in the entity's schema. Schema and table
+names must be lowercase identifiers.
+
+`Up` drops columns and constraints that the entity no longer declares, with
+their data; review `PlanUp` before running it against data you keep. A new
+`NOT NULL` column (a non-pointer field) needs a `default` when the table has
+rows. `Down` drops the foreign keys between its entities first, so they can be
+passed in any order; a foreign key from a table outside the run makes it fail.
+Indexes
+other than the primary key and unique constraints, triggers, functions and
+views are not managed: create them with the `functional` package or plain SQL.
 
 ### Repository
 
-Define a model with `db` struct tags (pgx `RowToAddrOfStructByName` convention):
+A repository works on an entity: a struct with `db` struct tags (pgx
+`RowToAddrOfStructByName` convention) that implements `repository.IEntity`,
+whose `Schema` and `Table` address its table. Implement both on the value
+receiver; an empty `Schema` leaves the table unqualified.
 
 ```go
 type User struct {
@@ -83,12 +155,17 @@ type User struct {
     Name  string `db:"name"`
     Email string `db:"email"`
 }
+
+func (User) Table() string  { return "users" }
+func (User) Schema() string { return "" }
 ```
 
-Create a repository once and reuse it:
+Create a repository once and reuse it. `WithSchema` overrides the entity's
+schema for a table that each deployment places in its own schema:
 
 ```go
-repo := repository.NewRepository[User](ds, "users")
+repo := repository.NewRepository[User](ds)
+tenant := repository.NewRepository[User](ds, repository.WithSchema("tenant_a"))
 ```
 
 **Select**
@@ -144,7 +221,8 @@ type UserOrder struct {
     OrderID int    `db:"order_id"`
 }
 
-repo := repository.NewRepository[UserOrder](ds, "users")
+// UserOrder implements IEntity with Table() "users".
+repo := repository.NewRepository[UserOrder](ds)
 rows, err := repo.Select().
     Join("orders", "users.id", repository.Equals, "orders.user_id").
     Where("orders.status", repository.Equals, "paid").
@@ -171,7 +249,8 @@ outside the transaction the caller meant.
 **Expressions**
 
 `Raw`, `Cast`, `Any` and `Excluded` build SQL fragments with their own
-arguments. They are accepted wherever a value is (`Where`, `Set`) and their
+arguments. `Cast` and `Any` accept only a type name (`uuid`, `text[]`,
+`numeric(78, 0)`, `timestamp(3) with time zone`); `Raw` SQL is trusted. They are accepted wherever a value is (`Where`, `Set`) and their
 `?` placeholders are renumbered to `$n` when the statement is built (`??`
 writes a literal `?`). CTEs bind arguments the same way.
 
@@ -200,7 +279,8 @@ wallets, err := repo.Select().
 ```
 
 `Columns`, `Omit` and `ColumnExpression` scan leniently: fields of the entity
-that are not selected keep their zero value. `OrderBy` calls accumulate keys.
+that are not selected keep their zero value. A `ColumnExpression` whose alias is
+a property replaces that column. `OrderBy` calls accumulate keys.
 `Count` and `Exists` ignore the projection, order, paging and lock. Join tables,
 aliases and conditions must be identifiers or qualified identifiers.
 
@@ -386,7 +466,14 @@ github.com/0x626f/pgxext
 │   ├── functional.types.go  # Volatility, CheckOption
 │   └── functional.view.go  # View, NewView
 ├── migration/
-│   └── migration.migrator.go  # Migration, MigrationSet, Migrator, NewMigrator
+│   ├── migration.catalog.go  # catalog reads: columns, constraints, enums
+│   ├── migration.conversion.go  # lossy type change classification
+│   ├── migration.inference.go  # Go type → SQL type and nullability
+│   ├── migration.migrator.go  # Migrator, NewMigrator, WithSQLFile, Up, Down, PlanUp, PlanDown
+│   ├── migration.model.go  # entity → table model, constraint naming
+│   ├── migration.plan.go  # Plan
+│   ├── migration.tag.go  # migrate tag parsing
+│   └── migration.types.go  # TagName, errors
 ├── notification/
 │   ├── notification.consumer.go  # Handler, Consumer, NewConsumer
 │   ├── notification.identifier.go  # identifier quoting and literals
@@ -395,6 +482,7 @@ github.com/0x626f/pgxext
 ├── repository/
 │   ├── repository.conditions.go  # Conditions, WHERE groups and rendering
 │   ├── repository.conflict.go  # ConflictUpdate, ON CONFLICT rendering
+│   ├── repository.entity.go  # IEntity, QualifiedName, ValidateAddress, WithSchema
 │   ├── repository.execution.go  # Statement, Collect, CollectOne, transaction selection
 │   ├── repository.expression.go  # Expression, Raw, Excluded, Cast, Any
 │   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery

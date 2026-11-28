@@ -36,6 +36,7 @@ func TestExpressionRenderRejectsPlaceholderMismatch(t *testing.T) {
 		"more placeholders": Raw("? + ?", 1),
 		"more arguments":    Raw("?", 1, 2),
 		"invalid cast":      Cast(1, "uuid; DROP TABLE x"),
+		"cast injection":    Cast(1, "int) OR (true"),
 		"invalid any":       Any([]int{1}, ""),
 		"invalid excluded":  Excluded("a.b"),
 	} {
@@ -56,6 +57,8 @@ func TestExpressionHelpersRenderTheirSQL(t *testing.T) {
 		"cast":     {Cast("id", "uuid"), "$1::uuid"},
 		"any":      {Any([]string{"a"}, "text[]"), "ANY($1::text[])"},
 		"typed":    {Cast(1, "numeric(78, 0)"), "$1::numeric(78, 0)"},
+		"time":     {Cast("x", "timestamp(3) with time zone"), "$1::timestamp(3) with time zone"},
+		"array":    {Any([]string{"a"}, "app.status[]"), "ANY($1::app.status[])"},
 		"excluded": {Excluded("name"), "EXCLUDED.name"},
 		"raw":      {Raw("NOW()"), "NOW()"},
 	} {
@@ -73,7 +76,7 @@ func TestExpressionHelpersRenderTheirSQL(t *testing.T) {
 }
 
 func TestStatementsBindExpressionsInWhereSetAndCTEs(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	for name, test := range map[string]struct {
 		statement Statement
 		sql       string
@@ -85,18 +88,18 @@ func TestStatementsBindExpressionsInWhereSetAndCTEs(t *testing.T) {
 				Where("name", Equals, "a").
 				Where("id", Equals, Any([]int{1, 2}, "int[]")).
 				Where("score", Greater, Raw("? * 2", 5)),
-			"WITH wanted AS (SELECT unnest($1::int[]) AS id) SELECT id, name, score, category FROM items" +
+			"WITH wanted AS (SELECT unnest($1::int[]) AS id) SELECT id, name, score, category FROM test_repo_items" +
 				" WHERE name = $2 AND id = ANY($3::int[]) AND score > $4 * 2",
 			[]any{[]int{1, 2}, "a", []int{1, 2}, 5},
 		},
 		"verbatim cte": {
 			repo.Select().With("tagged", "SELECT data ? 'key' FROM tags"),
-			"WITH tagged AS (SELECT data ? 'key' FROM tags) SELECT id, name, score, category FROM items",
+			"WITH tagged AS (SELECT data ? 'key' FROM tags) SELECT id, name, score, category FROM test_repo_items",
 			nil,
 		},
 		"insert": {
 			repo.Insert().Set("name", "a").Set("score", Raw("? + 1", 1)),
-			"INSERT INTO items (name, score) VALUES ($1, $2 + 1)",
+			"INSERT INTO test_repo_items (name, score) VALUES ($1, $2 + 1)",
 			[]any{"a", 1},
 		},
 		"update": {
@@ -105,13 +108,13 @@ func TestStatementsBindExpressionsInWhereSetAndCTEs(t *testing.T) {
 				Set("score", Raw("(SELECT score FROM source)")).
 				Set("name", "b").
 				Where("id", In, 1, Cast("2", "int")),
-			"WITH source AS (SELECT $1 AS score) UPDATE items SET score = (SELECT score FROM source), name = $2" +
+			"WITH source AS (SELECT $1 AS score) UPDATE test_repo_items SET score = (SELECT score FROM source), name = $2" +
 				" WHERE id IN ($3, $4::int)",
 			[]any{7, "b", 1, "2"},
 		},
 		"delete": {
 			repo.Delete().Where("id", Equals, Cast("1", "int")),
-			"DELETE FROM items WHERE id = $1::int",
+			"DELETE FROM test_repo_items WHERE id = $1::int",
 			[]any{"1"},
 		},
 	} {
@@ -131,7 +134,7 @@ func TestStatementsBindExpressionsInWhereSetAndCTEs(t *testing.T) {
 }
 
 func TestStatementsValidateExcludedProperties(t *testing.T) {
-	repo := NewRepository[testItem](nil, "items")
+	repo := NewRepository[testItem](nil)
 	if _, _, err := repo.Update().Set("name", Excluded("missing")).Build(); err == nil {
 		t.Fatal("Build accepted an unknown excluded property")
 	}

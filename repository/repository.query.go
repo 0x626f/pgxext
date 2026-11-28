@@ -19,7 +19,7 @@ import (
 // ── SelectQuery ───────────────────────────────────────────────────────────────
 
 // SelectQuery builds SELECT queries.
-type SelectQuery[T any] struct {
+type SelectQuery[T IEntity] struct {
 	repo        *Repository[T]
 	ctes        []CTEClause
 	columns     []Property
@@ -53,9 +53,9 @@ func (query *SelectQuery[T]) Columns(props ...Property) *SelectQuery[T] {
 	return query
 }
 
-// ColumnExpression selects expression as alias. Rows are scanned into T by
-// name, so alias must be a property of T; run the query with Collect to scan
-// into a type that has it.
+// ColumnExpression selects expression as alias. When alias is a property of
+// T, the expression replaces that column; otherwise run the query with
+// Collect to scan into a type that has the alias.
 func (query *SelectQuery[T]) ColumnExpression(alias string, expression Expression) *SelectQuery[T] {
 	query.expressions = append(query.expressions, columnExpression{alias: alias, expression: expression})
 	return query
@@ -226,8 +226,10 @@ func (query *SelectQuery[T]) selectedColumns(args *[]any) ([]string, error) {
 	if properties == nil {
 		properties = query.repo.properties
 	}
+	// A column expression replaces the property its alias names.
 	properties = slices.DeleteFunc(slices.Clone(properties), func(property Property) bool {
-		return slices.Contains(query.omitted, property)
+		return slices.Contains(query.omitted, property) ||
+			slices.ContainsFunc(query.expressions, func(column columnExpression) bool { return column.alias == property })
 	})
 	columns := make([]string, 0, len(properties)+len(query.expressions))
 	for _, property := range properties {
@@ -446,7 +448,7 @@ func (query *SelectQuery[T]) scanRow(ctx context.Context, tx []pgx.Tx, sql strin
 
 // InsertQuery builds INSERT queries, from Set values, from entities, or from
 // both: Set then overrides or adds a column for every entity row.
-type InsertQuery[T any] struct {
+type InsertQuery[T IEntity] struct {
 	repo             *Repository[T]
 	sets             []SetClause
 	entities         []*T
@@ -670,7 +672,7 @@ func (query *InsertQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) 
 // ── UpdateQuery ───────────────────────────────────────────────────────────────
 
 // UpdateQuery builds UPDATE queries.
-type UpdateQuery[T any] struct {
+type UpdateQuery[T IEntity] struct {
 	repo      *Repository[T]
 	ctes      []CTEClause
 	sets      []SetClause
@@ -846,7 +848,7 @@ func (query *UpdateQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) 
 // ── DeleteQuery ───────────────────────────────────────────────────────────────
 
 // DeleteQuery builds DELETE queries.
-type DeleteQuery[T any] struct {
+type DeleteQuery[T IEntity] struct {
 	repo      *Repository[T]
 	ctes      []CTEClause
 	wheres    []WhereClause

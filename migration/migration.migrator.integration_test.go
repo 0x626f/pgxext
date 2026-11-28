@@ -1,0 +1,531 @@
+package migration
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0x626f/pgxext"
+	"github.com/0x626f/pgxext/repository"
+)
+
+const testSchema = "pgxext_migration_test"
+
+// accountV1 is the first shape of the accounts table.
+type accountV1 struct {
+	ID        int64     `db:"id" migrate:"identity;pk"`
+	Email     string    `db:"email" migrate:"unique"`
+	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,INACTIVE];default:'ACTIVE'"`
+	Balance   int64     `db:"balance" migrate:"default:0;check:balance >= 0"`
+	Nickname  *string   `db:"nickname"`
+	Tags      []string  `db:"tags" migrate:"notnull;default:'{}'"`
+	CreatedAt time.Time `db:"created_at" migrate:"default:now()"`
+	Note      string    `db:"-"`
+}
+
+func (accountV1) Table() string  { return "accounts" }
+func (accountV1) Schema() string { return testSchema }
+
+// accountV2 renames email, drops nickname, retypes balance with a new check,
+// appends an enum label, adds score and makes tags nullable.
+type accountV2 struct {
+	ID        int64     `db:"id" migrate:"identity;pk"`
+	Login     string    `db:"login" migrate:"unique;was:email"`
+	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,INACTIVE,BLOCKED];default:'ACTIVE'"`
+	Balance   string    `db:"balance" migrate:"type:numeric(21,2);default:0;check:balance >= -100"`
+	Score     int32     `db:"score" migrate:"default:7"`
+	Tags      []string  `db:"tags"`
+	CreatedAt time.Time `db:"created_at" migrate:"default:now()"`
+}
+
+func (accountV2) Table() string  { return "accounts" }
+func (accountV2) Schema() string { return testSchema }
+
+// accountV3 removes the INACTIVE label, which recreates the enum type.
+type accountV3 struct {
+	ID        int64     `db:"id" migrate:"identity;pk"`
+	Login     string    `db:"login" migrate:"unique"`
+	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,BLOCKED];default:'BLOCKED'"`
+	Balance   string    `db:"balance" migrate:"type:numeric(21,2);default:0;check:balance >= -100"`
+	Score     int32     `db:"score" migrate:"default:7"`
+	Tags      []string  `db:"tags"`
+	CreatedAt time.Time `db:"created_at" migrate:"default:now()"`
+}
+
+func (accountV3) Table() string  { return "accounts" }
+func (accountV3) Schema() string { return testSchema }
+
+// session references accounts; it is listed first to check that foreign
+// keys do not depend on the entity order.
+type session struct {
+	ID        string `db:"id" migrate:"type:uuid;pk;default:gen_random_uuid()"`
+	AccountID int64  `db:"account_id" migrate:"references:pgxext_migration_test.accounts(id);on_delete:cascade"`
+}
+
+func (session) Table() string  { return "sessions" }
+func (session) Schema() string { return testSchema }
+
+// marker has no columns.
+type marker struct{}
+
+func (marker) Table() string  { return "markers" }
+func (marker) Schema() string { return testSchema }
+
+func requireSynchronized(t *testing.T, migrator *Migrator, entities ...repository.IEntity) {
+	t.Helper()
+	plan, err := migrator.PlanUp(t.Context(), entities...)
+	if err != nil {
+		t.Fatalf("PlanUp: %v", err)
+	}
+	if !plan.Empty() {
+		t.Fatalf("database differs from the entities after Up; plan:\n%s", plan)
+	}
+}
+
+func queryValue[T any](t *testing.T, ds *pgxext.DataSource, sql string, args ...any) T {
+	t.Helper()
+	var value T
+	row, err := ds.QueryRow(t.Context(), sql, args...)
+	if err == nil {
+		err = row.Scan(&value)
+	}
+	if err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return value
+}
+
+func TestUpCreatesTablesInAnyOrderAndIsIdempotent(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	ctx := t.Context()
+	migrator := NewMigrator(ds)
+
+	if err := migrator.Up(ctx, session{}, accountV1{}, marker{}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	requireSynchronized(t, migrator, session{}, accountV1{}, marker{})
+
+	accounts := repository.NewRepository[accountV1](ds)
+	account, err := accounts.Insert().Set("email", "a@example.com").Returning().One(ctx)
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if account.ID == 0 || account.Status != "ACTIVE" || account.Balance != 0 || account.Tags == nil || account.CreatedAt.IsZero() {
+		t.Fatalf("account defaults = %+v", account)
+	}
+	if _, err := accounts.Insert().Set("email", "b@example.com").Set("balance", -1).Execute(ctx); err == nil {
+		t.Fatal("insert accepted a balance that violates the check")
+	}
+	if _, err := ds.Exec(ctx, "INSERT INTO "+testSchema+".sessions (account_id) VALUES ($1)", account.ID); err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	if _, err := accounts.Delete().Where("id", repository.Equals, account.ID).Execute(ctx); err != nil {
+		t.Fatalf("delete account: %v", err)
+	}
+	if sessions := queryValue[int](t, ds, "SELECT count(*) FROM "+testSchema+".sessions"); sessions != 0 {
+		t.Fatalf("sessions after cascade = %d, want 0", sessions)
+	}
+	if columns := queryValue[int](t, ds, "SELECT relnatts FROM pg_class WHERE oid = '"+testSchema+".markers'::regclass"); columns != 0 {
+		t.Fatalf("markers has %d columns, want 0", columns)
+	}
+}
+
+func TestUpSynchronizesAChangedEntityAndKeepsData(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	ctx := t.Context()
+	migrator := NewMigrator(ds)
+	if err := migrator.Up(ctx, accountV1{}, session{}); err != nil {
+		t.Fatalf("Up v1: %v", err)
+	}
+	if _, err := ds.Exec(ctx, "INSERT INTO "+testSchema+".accounts (email, balance, nickname) VALUES ('kept@example.com', 5, 'nick')"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	plan, err := migrator.PlanUp(ctx, accountV2{}, session{})
+	if err != nil {
+		t.Fatalf("PlanUp v2: %v", err)
+	}
+	for _, want := range []string{
+		"ALTER TABLE " + testSchema + ".accounts DROP CONSTRAINT accounts_email_key",
+		"ALTER TABLE " + testSchema + ".accounts RENAME COLUMN email TO login",
+		"ALTER TYPE " + testSchema + ".account_status ADD VALUE 'BLOCKED'",
+		"ALTER TABLE " + testSchema + ".accounts DROP COLUMN nickname",
+		"ALTER TABLE " + testSchema + ".accounts ADD COLUMN score integer NOT NULL DEFAULT 7",
+		"ALTER TABLE " + testSchema + ".accounts ALTER COLUMN tags DROP NOT NULL",
+		"ALTER TABLE " + testSchema + ".accounts ADD CONSTRAINT accounts_login_key UNIQUE (login)",
+	} {
+		if !slices.Contains(plan.Statements(), want) {
+			t.Fatalf("plan lacks %q:\n%s", want, plan)
+		}
+	}
+
+	if err := migrator.Up(ctx, accountV2{}, session{}); err != nil {
+		t.Fatalf("Up v2: %v", err)
+	}
+	requireSynchronized(t, migrator, accountV2{}, session{})
+	kept, err := repository.NewRepository[accountV2](ds).Select().One(ctx)
+	if err != nil {
+		t.Fatalf("select v2: %v", err)
+	}
+	if kept.Login != "kept@example.com" || kept.Balance != "5.00" || kept.Score != 7 {
+		t.Fatalf("kept = %+v, want the renamed login, a numeric balance and the score default", kept)
+	}
+	if _, err := ds.Exec(ctx, "UPDATE "+testSchema+".accounts SET status = 'BLOCKED', balance = -50"); err != nil {
+		t.Fatalf("new label and check: %v", err)
+	}
+}
+
+func TestUpRecreatesAnEnumWhoseLabelsWereRemoved(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	ctx := t.Context()
+	migrator := NewMigrator(ds)
+	if err := migrator.Up(ctx, accountV2{}); err != nil {
+		t.Fatalf("Up v2: %v", err)
+	}
+	if _, err := ds.Exec(ctx, "INSERT INTO "+testSchema+".accounts (login, status) VALUES ('a', 'BLOCKED')"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	plan, err := migrator.PlanUp(ctx, accountV3{})
+	if err != nil {
+		t.Fatalf("PlanUp v3: %v", err)
+	}
+	if want := "ALTER TYPE " + testSchema + ".account_status RENAME TO account_status_replaced"; !slices.Contains(plan.Statements(), want) {
+		t.Fatalf("plan lacks %q:\n%s", want, plan)
+	}
+	if err := migrator.Up(ctx, accountV3{}); err != nil {
+		t.Fatalf("Up v3: %v", err)
+	}
+	requireSynchronized(t, migrator, accountV3{})
+	labels := queryValue[[]string](t, ds, "SELECT array_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = '"+testSchema+".account_status'::regtype")
+	if !slices.Equal(labels, []string{"ACTIVE", "BLOCKED"}) {
+		t.Fatalf("labels = %v, want [ACTIVE BLOCKED]", labels)
+	}
+	if replaced := queryValue[bool](t, ds, "SELECT to_regtype('"+testSchema+".account_status_replaced') IS NOT NULL"); replaced {
+		t.Fatal("the replaced enum type was not dropped")
+	}
+	if status := queryValue[string](t, ds, "SELECT status::text FROM "+testSchema+".accounts"); status != "BLOCKED" {
+		t.Fatalf("status = %q, want BLOCKED", status)
+	}
+}
+
+func TestPlansDoNotChangeTheDatabaseAndDownDropsTablesAndEnums(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "up.sql")
+	migrator := NewMigrator(ds, WithSQLFile(file))
+
+	plan, err := migrator.PlanUp(ctx, accountV1{}, session{})
+	if err != nil {
+		t.Fatalf("PlanUp: %v", err)
+	}
+	if plan.Empty() || !strings.HasPrefix(plan.Statements()[0], "CREATE SCHEMA "+testSchema) {
+		t.Fatalf("plan:\n%s", plan)
+	}
+	if exists := queryValue[bool](t, ds, "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = $1)", testSchema); exists {
+		t.Fatal("PlanUp created the schema")
+	}
+
+	if err := migrator.Up(ctx, accountV1{}, session{}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	written, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read SQL file: %v", err)
+	}
+	if string(written) != plan.String() {
+		t.Fatalf("SQL file:\n%s\nwant the plan:\n%s", written, plan)
+	}
+
+	down, err := migrator.PlanDown(ctx, accountV1{}, session{})
+	if err != nil {
+		t.Fatalf("PlanDown: %v", err)
+	}
+	want := []string{
+		"ALTER TABLE " + testSchema + ".sessions DROP CONSTRAINT sessions_account_id_fkey",
+		"DROP TABLE " + testSchema + ".sessions",
+		"DROP TABLE " + testSchema + ".accounts",
+		"DROP TYPE " + testSchema + ".account_status",
+	}
+	if !slices.Equal(down.Statements(), want) {
+		t.Fatalf("down plan = %q, want %q", down.Statements(), want)
+	}
+	if err := migrator.Down(context.Background(), accountV1{}, session{}); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+	if exists := queryValue[bool](t, ds, "SELECT to_regclass('"+testSchema+".accounts') IS NOT NULL OR to_regtype('"+testSchema+".account_status') IS NOT NULL"); exists {
+		t.Fatal("Down left the table or the enum type")
+	}
+	if again, err := migrator.PlanDown(ctx, accountV1{}, session{}); err != nil || !again.Empty() {
+		t.Fatalf("second PlanDown = %v, %v; want empty", again, err)
+	}
+}
+
+// exec runs setup SQL that is not under test.
+func exec(t *testing.T, ds *pgxext.DataSource, sql string) {
+	t.Helper()
+	if _, err := ds.Exec(t.Context(), sql); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+// upTo runs Up with entities and checks that the database then matches them.
+func upTo(t *testing.T, migrator *Migrator, entities ...repository.IEntity) {
+	t.Helper()
+	if err := migrator.Up(t.Context(), entities...); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	requireSynchronized(t, migrator, entities...)
+}
+
+type flagsV1 struct {
+	Flag int32 `db:"flag"`
+}
+
+func (flagsV1) Table() string  { return "flags" }
+func (flagsV1) Schema() string { return testSchema }
+
+type flagsBoolean struct {
+	Flag bool `db:"flag"`
+}
+
+func (flagsBoolean) Table() string  { return "flags" }
+func (flagsBoolean) Schema() string { return testSchema }
+
+type flagsForced struct {
+	Flag bool `db:"flag" migrate:"force"`
+}
+
+func (flagsForced) Table() string  { return "flags" }
+func (flagsForced) Schema() string { return testSchema }
+
+func TestUpRefusesExplicitCastsFromNonStringTypesUnlessForced(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, flagsV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".flags VALUES (5)")
+
+	if err := migrator.Up(t.Context(), flagsBoolean{}); !errors.Is(err, ErrLossyChange) {
+		t.Fatalf("integer to boolean: err = %v, want ErrLossyChange", err)
+	}
+	if flag := queryValue[int32](t, ds, "SELECT flag FROM "+testSchema+".flags"); flag != 5 {
+		t.Fatalf("refused change altered the value to %d", flag)
+	}
+	upTo(t, migrator, flagsForced{})
+	ds.Pool.Reset() // the earlier SELECT was prepared for the integer column
+	if flag := queryValue[bool](t, ds, "SELECT flag FROM "+testSchema+".flags"); !flag {
+		t.Fatal("forced integer to boolean did not convert 5 to true")
+	}
+}
+
+type keyedV1 struct {
+	A int64 `db:"a" migrate:"pk"`
+	B int64 `db:"b"`
+}
+
+func (keyedV1) Table() string  { return "keyed" }
+func (keyedV1) Schema() string { return testSchema }
+
+// keyedV2 moves the primary key to b and makes a nullable.
+type keyedV2 struct {
+	A *int64 `db:"a"`
+	B int64  `db:"b" migrate:"pk"`
+}
+
+func (keyedV2) Table() string  { return "keyed" }
+func (keyedV2) Schema() string { return testSchema }
+
+type codedV1 struct {
+	Code string `db:"code" migrate:"check:length(code) = 3"`
+}
+
+func (codedV1) Table() string  { return "coded" }
+func (codedV1) Schema() string { return testSchema }
+
+// codedV2 retypes code with a check that only applies to the new type.
+type codedV2 struct {
+	Code int32 `db:"code" migrate:"check:code > 0"`
+}
+
+func (codedV2) Table() string  { return "coded" }
+func (codedV2) Schema() string { return testSchema }
+
+type gradedV1 struct {
+	Grade string `db:"grade" migrate:"type:grade[A,B,C];check:grade <> 'B'"`
+}
+
+func (gradedV1) Table() string  { return "graded" }
+func (gradedV1) Schema() string { return testSchema }
+
+// gradedV2 removes a label, which recreates the type under the check.
+type gradedV2 struct {
+	Grade string `db:"grade" migrate:"type:grade[A,B];check:grade <> 'B'"`
+}
+
+func (gradedV2) Table() string  { return "graded" }
+func (gradedV2) Schema() string { return testSchema }
+
+func TestUpReleasesConstraintsBeforeChangingTheirColumns(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, keyedV1{}, codedV1{}, gradedV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".keyed VALUES (1, 2)")
+	exec(t, ds, "INSERT INTO "+testSchema+".coded VALUES ('123')")
+	exec(t, ds, "INSERT INTO "+testSchema+".graded VALUES ('A')")
+
+	upTo(t, migrator, keyedV2{}, codedV2{}, gradedV2{})
+	if code := queryValue[int32](t, ds, "SELECT code FROM "+testSchema+".coded"); code != 123 {
+		t.Fatalf("code = %d, want 123", code)
+	}
+	if grade := queryValue[string](t, ds, "SELECT grade::text FROM "+testSchema+".graded"); grade != "A" {
+		t.Fatalf("grade = %q, want A", grade)
+	}
+	if key := queryValue[string](t, ds, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'keyed_pkey' AND connamespace = '"+testSchema+"'::regnamespace"); key != "PRIMARY KEY (b)" {
+		t.Fatalf("primary key = %q, want PRIMARY KEY (b)", key)
+	}
+}
+
+type parentV1 struct {
+	Code string `db:"code" migrate:"type:varchar(10);unique"`
+}
+
+func (parentV1) Table() string  { return "parents" }
+func (parentV1) Schema() string { return testSchema }
+
+type childV1 struct {
+	Code string `db:"code" migrate:"type:varchar(10);references:parents(code)"`
+}
+
+func (childV1) Table() string  { return "children" }
+func (childV1) Schema() string { return testSchema }
+
+// parentV2 and childV2 remove the unique key and the foreign key on it.
+type parentV2 struct {
+	Code string `db:"code" migrate:"type:varchar(10)"`
+}
+
+func (parentV2) Table() string  { return "parents" }
+func (parentV2) Schema() string { return testSchema }
+
+type childV2 struct {
+	Code string `db:"code" migrate:"type:varchar(10)"`
+}
+
+func (childV2) Table() string  { return "children" }
+func (childV2) Schema() string { return testSchema }
+
+// parentV3 widens the code that a table outside the run references.
+type parentV3 struct {
+	Code string `db:"code" migrate:"type:varchar(20);unique"`
+}
+
+func (parentV3) Table() string  { return "parents" }
+func (parentV3) Schema() string { return testSchema }
+
+func TestUpDropsDependentConstraintsAcrossTablesInAnyOrder(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, parentV1{}, childV1{})
+	// The parent comes first, so its unique key would go before the child's
+	// foreign key without the cross-table release.
+	upTo(t, migrator, parentV2{}, childV2{})
+}
+
+func TestUpRestoresForeignKeysOfTablesOutsideTheRun(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, parentV1{})
+	exec(t, ds, "CREATE TABLE "+testSchema+".outsiders (code varchar(10) CONSTRAINT outsiders_code_fkey REFERENCES "+testSchema+".parents(code))")
+	exec(t, ds, "INSERT INTO "+testSchema+".parents VALUES ('a')")
+	exec(t, ds, "INSERT INTO "+testSchema+".outsiders VALUES ('a')")
+
+	upTo(t, migrator, parentV3{})
+	if count := queryValue[int](t, ds, "SELECT count(*) FROM pg_constraint WHERE conname = 'outsiders_code_fkey'"); count != 1 {
+		t.Fatalf("outsiders_code_fkey count = %d, want the restored key", count)
+	}
+	if _, err := ds.Exec(t.Context(), "INSERT INTO "+testSchema+".outsiders VALUES ('missing')"); err == nil {
+		t.Fatal("the restored foreign key does not enforce")
+	}
+}
+
+func TestDownDropsTablesThatReferenceEachOtherInAnyOrder(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, parentV1{}, childV1{})
+	// Reverse order would drop children first; pass the parent last to make
+	// Down drop the parent first.
+	if err := migrator.Down(t.Context(), childV1{}, parentV1{}); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+}
+
+type levelV1 struct {
+	Level string `db:"level" migrate:"type:level[LOW,HIGH];default:'LOW'"`
+}
+
+func (levelV1) Table() string  { return "levels" }
+func (levelV1) Schema() string { return testSchema }
+
+// levelV2 adds a label and uses it as the default in the same run.
+type levelV2 struct {
+	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP];default:'TOP'"`
+}
+
+func (levelV2) Table() string  { return "levels" }
+func (levelV2) Schema() string { return testSchema }
+
+func TestUpUsesALabelItAddsInTheSameRun(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, levelV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".levels VALUES ('HIGH')")
+	upTo(t, migrator, levelV2{})
+	exec(t, ds, "INSERT INTO "+testSchema+".levels DEFAULT VALUES")
+	if count := queryValue[int](t, ds, "SELECT count(*) FROM "+testSchema+".levels WHERE level::text IN ('HIGH', 'TOP')"); count != 2 {
+		t.Fatalf("rows with HIGH or TOP = %d, want 2", count)
+	}
+}
+
+type sequencedV1 struct {
+	ID     *int64 `db:"id"`
+	Serial int64  `db:"serial" migrate:"default:nextval('pgxext_migration_test.serials')"`
+}
+
+func (sequencedV1) Table() string  { return "sequenced" }
+func (sequencedV1) Schema() string { return testSchema }
+
+// sequencedV2 makes a nullable column and a defaulted column identities.
+type sequencedV2 struct {
+	ID     int64 `db:"id" migrate:"identity"`
+	Serial int64 `db:"serial" migrate:"identity"`
+}
+
+func (sequencedV2) Table() string  { return "sequenced" }
+func (sequencedV2) Schema() string { return testSchema }
+
+func TestUpAddsIdentityToNullableAndDefaultedColumns(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	exec(t, ds, "CREATE SCHEMA "+testSchema)
+	exec(t, ds, "CREATE SEQUENCE "+testSchema+".serials")
+	upTo(t, migrator, sequencedV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".sequenced (id) VALUES (1)")
+	upTo(t, migrator, sequencedV2{})
+	upTo(t, migrator, sequencedV1{})
+}
