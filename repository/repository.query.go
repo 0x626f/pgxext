@@ -324,7 +324,11 @@ func (query *SelectQuery[T]) validate() error {
 
 // Build returns the SELECT SQL and its arguments.
 func (query *SelectQuery[T]) Build() (string, []any, error) {
-	return query.buildSelectSQL(query.limit)
+	hooked, err := query.hooked()
+	if err != nil {
+		return "", nil, err
+	}
+	return hooked.buildSelectSQL(query.limit)
 }
 
 func (query *SelectQuery[T]) dataSource() *pgxext.DataSource {
@@ -333,7 +337,11 @@ func (query *SelectQuery[T]) dataSource() *pgxext.DataSource {
 
 // collect runs a SELECT built with limit and scans every row into T.
 func (query *SelectQuery[T]) collect(ctx context.Context, limit uint, tx []pgx.Tx) ([]*T, error) {
-	sql, args, err := query.buildSelectSQL(limit)
+	hooked, err := query.hooked()
+	if err != nil {
+		return nil, err
+	}
+	sql, args, err := hooked.buildSelectSQL(limit)
 	if err != nil {
 		return nil, err
 	}
@@ -345,7 +353,7 @@ func (query *SelectQuery[T]) collect(ctx context.Context, limit uint, tx []pgx.T
 	if err != nil {
 		return nil, err
 	}
-	return collectEntities[T](rows, query.projected())
+	return collectEntities[T](rows, hooked.projected())
 }
 
 // Execute runs the SELECT query.
@@ -386,15 +394,19 @@ func (query *SelectQuery[T]) Exists(ctx context.Context, tx ...pgx.Tx) (bool, er
 	var args []any
 	var sb strings.Builder
 
-	if err := query.validate(); err != nil {
+	hooked, err := query.hooked()
+	if err != nil {
+		return false, err
+	}
+	if err := hooked.validate(); err != nil {
 		return false, err
 	}
 
-	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+	if err := writeCTESQL(&sb, hooked.ctes, &args); err != nil {
 		return false, err
 	}
 	sb.WriteString("SELECT EXISTS(SELECT 1")
-	if err := query.buildFrom(&sb, &args); err != nil {
+	if err := hooked.buildFrom(&sb, &args); err != nil {
 		return false, err
 	}
 	sb.WriteString(")")
@@ -412,15 +424,19 @@ func (query *SelectQuery[T]) Count(ctx context.Context, tx ...pgx.Tx) (int64, er
 	var args []any
 	var sb strings.Builder
 
-	if err := query.validate(); err != nil {
+	hooked, err := query.hooked()
+	if err != nil {
+		return 0, err
+	}
+	if err := hooked.validate(); err != nil {
 		return 0, err
 	}
 
-	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
+	if err := writeCTESQL(&sb, hooked.ctes, &args); err != nil {
 		return 0, err
 	}
 	sb.WriteString("SELECT COUNT(*)")
-	if err := query.buildFrom(&sb, &args); err != nil {
+	if err := hooked.buildFrom(&sb, &args); err != nil {
 		return 0, err
 	}
 
@@ -577,6 +593,19 @@ func (query *InsertQuery[T]) validate() error {
 
 // Build returns the INSERT SQL and its arguments.
 func (query *InsertQuery[T]) Build() (string, []any, error) {
+	// Checked before the hooks, so that a hook never turns an empty statement
+	// into a row of its own values.
+	if len(query.entities) == 0 && len(query.sets) == 0 {
+		return "", nil, fmt.Errorf("repository: no columns to insert for table %q", query.repo.table)
+	}
+	hooked, err := query.hooked()
+	if err != nil {
+		return "", nil, err
+	}
+	return hooked.build()
+}
+
+func (query *InsertQuery[T]) build() (string, []any, error) {
 	if err := query.validate(); err != nil {
 		return "", nil, err
 	}
@@ -699,6 +728,17 @@ func (query *UpdateQuery[T]) Set(prop Property, value any) *UpdateQuery[T] {
 	return query
 }
 
+// Unset removes the assignments of props, so an entity hook can keep a column
+// it manages from being updated.
+func (query *UpdateQuery[T]) Unset(props ...Property) *UpdateQuery[T] {
+	// DeleteFunc works in place: cloning first keeps the query this one was
+	// copied from intact, such as the caller's query behind a hook's copy.
+	query.sets = slices.DeleteFunc(slices.Clone(query.sets), func(set SetClause) bool {
+		return slices.Contains(props, set.property)
+	})
+	return query
+}
+
 // From adds a table to UPDATE … FROM, whose columns the assignments and
 // conditions can reference as qualified properties.
 func (query *UpdateQuery[T]) From(table string, alias ...string) *UpdateQuery[T] {
@@ -757,6 +797,19 @@ func (query *UpdateQuery[T]) OrWhereGroup(build func(*Conditions)) *UpdateQuery[
 
 // Build returns the UPDATE SQL and its arguments.
 func (query *UpdateQuery[T]) Build() (string, []any, error) {
+	// Checked before the hooks, so that a hook never turns an UPDATE without
+	// assignments into one that writes only its own.
+	if len(query.sets) == 0 {
+		return "", nil, fmt.Errorf("repository: no SET clauses for UPDATE on table %q", query.repo.table)
+	}
+	hooked, err := query.hooked()
+	if err != nil {
+		return "", nil, err
+	}
+	return hooked.build()
+}
+
+func (query *UpdateQuery[T]) build() (string, []any, error) {
 	if len(query.sets) == 0 {
 		return "", nil, fmt.Errorf("repository: no SET clauses for UPDATE on table %q", query.repo.table)
 	}
@@ -914,6 +967,14 @@ func (query *DeleteQuery[T]) Returning(props ...Property) *DeleteQuery[T] {
 
 // Build returns the DELETE SQL and its arguments.
 func (query *DeleteQuery[T]) Build() (string, []any, error) {
+	hooked, err := query.hooked()
+	if err != nil {
+		return "", nil, err
+	}
+	return hooked.build()
+}
+
+func (query *DeleteQuery[T]) build() (string, []any, error) {
 	var args []any
 	var sb strings.Builder
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {

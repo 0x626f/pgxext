@@ -15,6 +15,10 @@ type Property = string
 // Repository builds queries for the table of an entity.
 type Repository[T IEntity] struct {
 	DataSource  *pgxext.DataSource
+	onSelect    func(*SelectQuery[T]) error
+	onInsert    func(*InsertQuery[T]) error
+	onUpdate    func(*UpdateQuery[T]) error
+	onDelete    func(*DeleteQuery[T]) error
 	table       string
 	properties  []Property
 	propertySet map[string]struct{}
@@ -23,7 +27,8 @@ type Repository[T IEntity] struct {
 }
 
 // NewRepository creates the Repository of T's table, addressed by T's Schema
-// and Table unless WithSchema overrides the schema. An invalid address is
+// and Table unless WithSchema overrides the schema. When T implements
+// IEntityHook[T], its hooks change every statement. An invalid address is
 // returned by every statement the repository builds.
 func NewRepository[T IEntity](source *pgxext.DataSource, options ...Option) *Repository[T] {
 	var settings repositoryOptions
@@ -45,7 +50,7 @@ func NewRepository[T IEntity](source *pgxext.DataSource, options ...Option) *Rep
 	for _, p := range props {
 		set[p] = struct{}{}
 	}
-	return &Repository[T]{
+	repository := &Repository[T]{
 		DataSource:  source,
 		table:       QualifiedName(schema, entity.Table()),
 		properties:  props,
@@ -53,6 +58,13 @@ func NewRepository[T IEntity](source *pgxext.DataSource, options ...Option) *Rep
 		fields:      inspectFields(t),
 		err:         ValidateAddress(schema, entity.Table()),
 	}
+	if hook, ok := any(entity).(IEntityHook[T]); ok {
+		repository.onSelect = hook.OnSelect
+		repository.onInsert = hook.OnInsert
+		repository.onUpdate = hook.OnUpdate
+		repository.onDelete = hook.OnDelete
+	}
+	return repository
 }
 
 // Name returns the table the repository queries, qualified by its schema.
