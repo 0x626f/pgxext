@@ -75,6 +75,20 @@ func (repository *Repository[T]) validateProperties(props []Property) error {
 	return nil
 }
 
+// validateJoin checks that a join names only identifiers, so it cannot carry
+// arbitrary SQL.
+func (repository *Repository[T]) validateJoin(join JoinClause) error {
+	for _, name := range []string{join.table, join.on, join.value} {
+		if !isIdentifier(name) && !isQualifiedProperty(name) {
+			return fmt.Errorf("%s repository: invalid join identifier %q", repository.table, name)
+		}
+	}
+	if join.alias != "" && !isIdentifier(join.alias) {
+		return fmt.Errorf("%s repository: invalid join alias %q", repository.table, join.alias)
+	}
+	return nil
+}
+
 func isQualifiedProperty(p Property) bool {
 	parts := strings.SplitSeq(p, ".")
 	for part := range parts {

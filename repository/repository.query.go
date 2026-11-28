@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/0x626f/pgxext"
@@ -18,13 +19,17 @@ import (
 
 // SelectQuery builds SELECT queries.
 type SelectQuery[T any] struct {
-	repo    *Repository[T]
-	ctes    []CTEClause
-	joins   []JoinClause
-	wheres  []WhereClause
-	orderBy Property
-	sortOpt SortOption
-	limit   uint
+	repo        *Repository[T]
+	ctes        []CTEClause
+	columns     []Property
+	omitted     []Property
+	expressions []columnExpression
+	joins       []JoinClause
+	wheres      []WhereClause
+	orders      []orderClause
+	limit       uint
+	offset      uint
+	lock        lockClause
 }
 
 // With adds a CTE. Arguments bind to "?" placeholders in sql as in Raw; a CTE
@@ -40,6 +45,28 @@ func (query *SelectQuery[T]) WithRecursive(name, sql string, args ...any) *Selec
 	return query
 }
 
+// Columns selects only props instead of every mapped property. Fields of T
+// that are not selected keep their zero value. Calls accumulate.
+func (query *SelectQuery[T]) Columns(props ...Property) *SelectQuery[T] {
+	query.columns = append(query.columns, props...)
+	return query
+}
+
+// ColumnExpression selects expression as alias. Rows are scanned into T by
+// name, so alias must be a property of T; run the query with Collect to scan
+// into a type that has it.
+func (query *SelectQuery[T]) ColumnExpression(alias string, expression Expression) *SelectQuery[T] {
+	query.expressions = append(query.expressions, columnExpression{alias: alias, expression: expression})
+	return query
+}
+
+// Omit leaves props out of the selected columns, so their fields of T keep
+// their zero value: Omit("private_key") never reads the column.
+func (query *SelectQuery[T]) Omit(props ...Property) *SelectQuery[T] {
+	query.omitted = append(query.omitted, props...)
+	return query
+}
+
 // Where adds an AND condition. A value may be an Expression.
 func (query *SelectQuery[T]) Where(prop Property, op Operator, values ...any) *SelectQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values})
@@ -52,7 +79,34 @@ func (query *SelectQuery[T]) OrWhere(prop Property, op Operator, values ...any) 
 	return query
 }
 
-// Join adds an INNER JOIN.
+// WhereExpression adds expression as an AND condition.
+func (query *SelectQuery[T]) WhereExpression(expression Expression) *SelectQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, false))
+	return query
+}
+
+// OrWhereExpression adds expression as an OR condition.
+func (query *SelectQuery[T]) OrWhereExpression(expression Expression) *SelectQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, true))
+	return query
+}
+
+// WhereGroup adds the conditions built by build, in parentheses, as an AND
+// condition.
+func (query *SelectQuery[T]) WhereGroup(build func(*Conditions)) *SelectQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, false))
+	return query
+}
+
+// OrWhereGroup adds the conditions built by build, in parentheses, as an OR
+// condition.
+func (query *SelectQuery[T]) OrWhereGroup(build func(*Conditions)) *SelectQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, true))
+	return query
+}
+
+// Join adds an INNER JOIN. The table, the alias and both sides of the
+// condition must be identifiers or qualified identifiers.
 func (query *SelectQuery[T]) Join(table, on string, op Operator, value string, alias ...string) *SelectQuery[T] {
 	return query.appendJoin(Inner, table, on, op, value, alias...)
 }
@@ -81,16 +135,65 @@ func (query *SelectQuery[T]) appendJoin(kind JoinType, table, on string, op Oper
 	return query
 }
 
-// OrderBy sets ORDER BY.
+// OrderBy appends an ORDER BY key; calls accumulate in order:
+// OrderBy("created_at", ASC).OrderBy("id", ASC).
 func (query *SelectQuery[T]) OrderBy(prop Property, sort SortOption) *SelectQuery[T] {
-	query.orderBy = prop
-	query.sortOpt = sort
+	query.orders = append(query.orders, orderClause{property: prop, sort: sort})
 	return query
 }
 
 // Limit sets LIMIT.
 func (query *SelectQuery[T]) Limit(n uint) *SelectQuery[T] {
 	query.limit = n
+	return query
+}
+
+// Offset sets OFFSET.
+func (query *SelectQuery[T]) Offset(n uint) *SelectQuery[T] {
+	query.offset = n
+	return query
+}
+
+// ForUpdate locks the selected rows with FOR UPDATE.
+func (query *SelectQuery[T]) ForUpdate() *SelectQuery[T] {
+	query.lock.strength = "FOR UPDATE"
+	return query
+}
+
+// ForNoKeyUpdate locks the selected rows with FOR NO KEY UPDATE.
+func (query *SelectQuery[T]) ForNoKeyUpdate() *SelectQuery[T] {
+	query.lock.strength = "FOR NO KEY UPDATE"
+	return query
+}
+
+// ForShare locks the selected rows with FOR SHARE.
+func (query *SelectQuery[T]) ForShare() *SelectQuery[T] {
+	query.lock.strength = "FOR SHARE"
+	return query
+}
+
+// ForKeyShare locks the selected rows with FOR KEY SHARE.
+func (query *SelectQuery[T]) ForKeyShare() *SelectQuery[T] {
+	query.lock.strength = "FOR KEY SHARE"
+	return query
+}
+
+// Of limits the row lock to tables (names or join aliases).
+func (query *SelectQuery[T]) Of(tables ...string) *SelectQuery[T] {
+	query.lock.of = append(query.lock.of, tables...)
+	return query
+}
+
+// SkipLocked skips rows that another transaction has locked.
+func (query *SelectQuery[T]) SkipLocked() *SelectQuery[T] {
+	query.lock.wait = "SKIP LOCKED"
+	return query
+}
+
+// NoWait fails instead of waiting for rows that another transaction has
+// locked.
+func (query *SelectQuery[T]) NoWait() *SelectQuery[T] {
+	query.lock.wait = "NOWAIT"
 	return query
 }
 
@@ -114,6 +217,43 @@ func (query *SelectQuery[T]) buildFrom(sb *strings.Builder, args *[]any) error {
 	return nil
 }
 
+// selectedColumns returns the SELECT list: the chosen or mapped properties
+// without the omitted ones, qualified by the table when the query joins,
+// followed by the column expressions.
+func (query *SelectQuery[T]) selectedColumns(args *[]any) ([]string, error) {
+	properties := query.columns
+	if properties == nil {
+		properties = query.repo.properties
+	}
+	properties = slices.DeleteFunc(slices.Clone(properties), func(property Property) bool {
+		return slices.Contains(query.omitted, property)
+	})
+	columns := make([]string, 0, len(properties)+len(query.expressions))
+	for _, property := range properties {
+		if len(query.joins) > 0 && !strings.Contains(property, ".") {
+			property = query.repo.table + "." + property
+		}
+		columns = append(columns, property)
+	}
+	for _, column := range query.expressions {
+		sql, err := column.expression.render(args)
+		if err != nil {
+			return nil, err
+		}
+		columns = append(columns, sql+" AS "+column.alias)
+	}
+	if len(columns) == 0 {
+		return nil, fmt.Errorf("repository: no columns to select from table %q", query.repo.table)
+	}
+	return columns, nil
+}
+
+// projected reports whether the query selects other than every mapped
+// property, so rows are scanned leniently.
+func (query *SelectQuery[T]) projected() bool {
+	return query.columns != nil || len(query.omitted) > 0 || len(query.expressions) > 0
+}
+
 // buildSelectSQL builds SELECT SQL.
 func (query *SelectQuery[T]) buildSelectSQL(limit uint) (string, []any, error) {
 	var args []any
@@ -122,37 +262,57 @@ func (query *SelectQuery[T]) buildSelectSQL(limit uint) (string, []any, error) {
 	if err := query.validate(); err != nil {
 		return "", nil, err
 	}
+	if err := query.lock.validate(); err != nil {
+		return "", nil, err
+	}
 
 	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
 		return "", nil, err
 	}
 
-	cols := query.repo.properties
-	if len(query.joins) > 0 {
-		qualified := make([]string, len(cols))
-		for i, c := range cols {
-			qualified[i] = query.repo.table + "." + c
-		}
-		cols = qualified
+	cols, err := query.selectedColumns(&args)
+	if err != nil {
+		return "", nil, err
 	}
 	fmt.Fprintf(&sb, "SELECT %s", strings.Join(cols, ", "))
 	if err := query.buildFrom(&sb, &args); err != nil {
 		return "", nil, err
 	}
 
-	if query.orderBy != "" {
-		fmt.Fprintf(&sb, " ORDER BY %s %s", query.orderBy, query.sortOpt)
+	if len(query.orders) > 0 {
+		keys := make([]string, len(query.orders))
+		for index, order := range query.orders {
+			keys[index] = order.property + " " + order.sort.String()
+		}
+		fmt.Fprintf(&sb, " ORDER BY %s", strings.Join(keys, ", "))
 	}
 	if limit > 0 {
 		fmt.Fprintf(&sb, " LIMIT %d", limit)
 	}
+	if query.offset > 0 {
+		fmt.Fprintf(&sb, " OFFSET %d", query.offset)
+	}
+	query.lock.write(&sb)
 
 	return sb.String(), args, nil
 }
 
 func (query *SelectQuery[T]) validate() error {
-	if query.orderBy != "" {
-		if err := query.repo.validateProperties([]Property{query.orderBy}); err != nil {
+	properties := slices.Concat(query.columns, query.omitted)
+	for _, order := range query.orders {
+		properties = append(properties, order.property)
+	}
+	for _, column := range query.expressions {
+		if !isIdentifier(column.alias) {
+			return fmt.Errorf("%s repository: invalid column alias %q", query.repo.table, column.alias)
+		}
+		properties = append(properties, column.expression.properties...)
+	}
+	if err := query.repo.validateProperties(properties); err != nil {
+		return err
+	}
+	for _, join := range query.joins {
+		if err := query.repo.validateJoin(join); err != nil {
 			return err
 		}
 	}
@@ -182,7 +342,7 @@ func (query *SelectQuery[T]) collect(ctx context.Context, limit uint, tx []pgx.T
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[T])
+	return collectEntities[T](rows, query.projected())
 }
 
 // Execute runs the SELECT query.
@@ -217,7 +377,8 @@ func (query *SelectQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) 
 	return only(results)
 }
 
-// Exists reports whether any row matches.
+// Exists reports whether any row matches. The selected columns, order, limit,
+// offset and lock do not apply.
 func (query *SelectQuery[T]) Exists(ctx context.Context, tx ...pgx.Tx) (bool, error) {
 	var args []any
 	var sb strings.Builder
@@ -242,7 +403,8 @@ func (query *SelectQuery[T]) Exists(ctx context.Context, tx ...pgx.Tx) (bool, er
 	return exists, nil
 }
 
-// Count returns the number of matching rows.
+// Count returns the number of matching rows. The selected columns, order,
+// limit, offset and lock do not apply.
 func (query *SelectQuery[T]) Count(ctx context.Context, tx ...pgx.Tx) (int64, error) {
 	var args []any
 	var sb strings.Builder
@@ -410,6 +572,32 @@ func (query *UpdateQuery[T]) OrWhere(prop Property, op Operator, values ...any) 
 	return query
 }
 
+// WhereExpression adds expression as an AND condition.
+func (query *UpdateQuery[T]) WhereExpression(expression Expression) *UpdateQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, false))
+	return query
+}
+
+// OrWhereExpression adds expression as an OR condition.
+func (query *UpdateQuery[T]) OrWhereExpression(expression Expression) *UpdateQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, true))
+	return query
+}
+
+// WhereGroup adds the conditions built by build, in parentheses, as an AND
+// condition.
+func (query *UpdateQuery[T]) WhereGroup(build func(*Conditions)) *UpdateQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, false))
+	return query
+}
+
+// OrWhereGroup adds the conditions built by build, in parentheses, as an OR
+// condition.
+func (query *UpdateQuery[T]) OrWhereGroup(build func(*Conditions)) *UpdateQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, true))
+	return query
+}
+
 // Build returns the UPDATE SQL and its arguments.
 func (query *UpdateQuery[T]) Build() (string, []any, error) {
 	if len(query.sets) == 0 {
@@ -496,6 +684,32 @@ func (query *DeleteQuery[T]) Where(prop Property, op Operator, values ...any) *D
 // OrWhere adds an OR condition. A value may be an Expression.
 func (query *DeleteQuery[T]) OrWhere(prop Property, op Operator, values ...any) *DeleteQuery[T] {
 	query.wheres = append(query.wheres, WhereClause{property: prop, op: op, values: values, or: true})
+	return query
+}
+
+// WhereExpression adds expression as an AND condition.
+func (query *DeleteQuery[T]) WhereExpression(expression Expression) *DeleteQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, false))
+	return query
+}
+
+// OrWhereExpression adds expression as an OR condition.
+func (query *DeleteQuery[T]) OrWhereExpression(expression Expression) *DeleteQuery[T] {
+	query.wheres = append(query.wheres, expressionClause(expression, true))
+	return query
+}
+
+// WhereGroup adds the conditions built by build, in parentheses, as an AND
+// condition.
+func (query *DeleteQuery[T]) WhereGroup(build func(*Conditions)) *DeleteQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, false))
+	return query
+}
+
+// OrWhereGroup adds the conditions built by build, in parentheses, as an OR
+// condition.
+func (query *DeleteQuery[T]) OrWhereGroup(build func(*Conditions)) *DeleteQuery[T] {
+	query.wheres = append(query.wheres, groupClause(build, true))
 	return query
 }
 
@@ -586,89 +800,4 @@ func buildCTESQL(ctes []CTEClause, args *[]any) (string, error) {
 		keyword = "WITH RECURSIVE "
 	}
 	return keyword + strings.Join(parts, ", "), nil
-}
-
-// buildWhereSQL builds WHERE SQL.
-func buildWhereSQL(wheres []WhereClause, args *[]any) (string, error) {
-	if len(wheres) == 0 {
-		return "", nil
-	}
-
-	// Split into AND-separated groups; each group holds one or more clauses
-	// joined by OR (a new group starts whenever or==false).
-	type group []WhereClause
-	var groups []group
-	for _, w := range wheres {
-		if !w.or || len(groups) == 0 {
-			groups = append(groups, group{w})
-		} else {
-			groups[len(groups)-1] = append(groups[len(groups)-1], w)
-		}
-	}
-
-	andParts := make([]string, len(groups))
-	for i, g := range groups {
-		if len(g) == 1 {
-			sql, err := whereClauseSQL(g[0], args)
-			if err != nil {
-				return "", err
-			}
-			andParts[i] = sql
-		} else {
-			orParts := make([]string, len(g))
-			for j, w := range g {
-				sql, err := whereClauseSQL(w, args)
-				if err != nil {
-					return "", err
-				}
-				orParts[j] = sql
-			}
-			andParts[i] = "(" + strings.Join(orParts, " OR ") + ")"
-		}
-	}
-	return "WHERE " + strings.Join(andParts, " AND "), nil
-}
-
-// whereClauseSQL builds one WHERE clause.
-func whereClauseSQL(w WhereClause, args *[]any) (string, error) {
-	switch w.op {
-	case IsNull, IsNotNull:
-		return w.property + " " + w.op.String(), nil
-
-	case In, NotIn:
-		if len(w.values) == 0 {
-			if w.op == In {
-				return "FALSE", nil
-			}
-			return "TRUE", nil
-		}
-		ph := make([]string, len(w.values))
-		for i, v := range w.values {
-			placeholder, err := bind(v, args)
-			if err != nil {
-				return "", err
-			}
-			ph[i] = placeholder
-		}
-		return fmt.Sprintf("%s %s (%s)", w.property, w.op, strings.Join(ph, ", ")), nil
-
-	default:
-		if len(w.values) == 0 {
-			return "", fmt.Errorf("repository: missing value for WHERE %q %s", w.property, w.op)
-		}
-		placeholder, err := bind(w.values[0], args)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%s %s %s", w.property, w.op, placeholder), nil
-	}
-}
-
-func whereProperties(wheres []WhereClause) []Property {
-	props := make([]Property, 0, len(wheres))
-	for _, w := range wheres {
-		props = append(props, w.property)
-		props = append(props, expressionProperties(w.values...)...)
-	}
-	return props
 }

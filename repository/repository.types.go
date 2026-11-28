@@ -1,7 +1,11 @@
 // Package repository provides a generic PostgreSQL query builder.
 package repository
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
 
 var (
 	// ErrNotFound is returned by One and CollectOne when no row matches.
@@ -140,12 +144,16 @@ func (option SortOption) String() string {
 
 // ── Clause types ──────────────────────────────────────────────────────────────
 
-// WhereClause is a WHERE condition.
+// WhereClause is a WHERE condition: a property comparison, an expression or
+// a parenthesized group of clauses.
 type WhereClause struct {
-	property Property
-	op       Operator
-	values   []any
-	or       bool
+	property   Property
+	op         Operator
+	values     []any
+	or         bool
+	expression *Expression
+	group      []WhereClause
+	grouped    bool
 }
 
 // JoinClause is a JOIN clause.
@@ -170,4 +178,48 @@ type CTEClause struct {
 	query     string
 	args      []any
 	recursive bool
+}
+
+// orderClause is one ORDER BY key.
+type orderClause struct {
+	property Property
+	sort     SortOption
+}
+
+// columnExpression is an expression selected under an alias.
+type columnExpression struct {
+	alias      string
+	expression Expression
+}
+
+// lockClause is a SELECT row-locking clause: FOR UPDATE [OF …] [SKIP LOCKED].
+type lockClause struct {
+	strength string
+	of       []string
+	wait     string
+}
+
+func (lock lockClause) validate() error {
+	if lock.strength == "" && (len(lock.of) > 0 || lock.wait != "") {
+		return errors.New("repository: Of, SkipLocked and NoWait need a lock: ForUpdate, ForNoKeyUpdate, ForShare or ForKeyShare")
+	}
+	for _, table := range lock.of {
+		if !isIdentifier(table) && !isQualifiedProperty(table) {
+			return fmt.Errorf("repository: invalid lock table %q", table)
+		}
+	}
+	return nil
+}
+
+func (lock lockClause) write(sb *strings.Builder) {
+	if lock.strength == "" {
+		return
+	}
+	sb.WriteString(" " + lock.strength)
+	if len(lock.of) > 0 {
+		sb.WriteString(" OF " + strings.Join(lock.of, ", "))
+	}
+	if lock.wait != "" {
+		sb.WriteString(" " + lock.wait)
+	}
 }

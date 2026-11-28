@@ -183,6 +183,27 @@ repo.Update().
     Execute(ctx)
 ```
 
+**Projection, ordering, paging and locks**
+
+```go
+wallets, err := repo.Select().
+    Omit("private_key").                          // never read the column
+    ColumnExpression("label", repository.Raw("upper(label)")).
+    WhereGroup(func(group *repository.Conditions) {
+        group.Where("state", repository.Equals, "ready").
+            OrWhereExpression(repository.Raw("lease_until <= statement_timestamp()"))
+    }).
+    OrderBy("available_at", repository.ASC).OrderBy("id", repository.ASC).
+    Limit(50).Offset(100).
+    ForUpdate().SkipLocked().                     // also ForNoKeyUpdate, ForShare, ForKeyShare, Of, NoWait
+    Execute(ctx, tx)
+```
+
+`Columns`, `Omit` and `ColumnExpression` scan leniently: fields of the entity
+that are not selected keep their zero value. `OrderBy` calls accumulate keys.
+`Count` and `Exists` ignore the projection, order, paging and lock. Join tables,
+aliases and conditions must be identifiers or qualified identifiers.
+
 **One, Build and Collect**
 
 `One` returns `ErrNotFound` or `ErrMultipleRows` unless exactly one row
@@ -347,6 +368,7 @@ github.com/0x626f/pgxext
 │   ├── notification.trigger.go  # Notification, NewNotification
 │   └── notification.types.go  # Operation, PayloadProperty, Payload, Event
 ├── repository/
+│   ├── repository.conditions.go  # Conditions, WHERE groups and rendering
 │   ├── repository.execution.go  # Statement, Collect, CollectOne, transaction selection
 │   ├── repository.expression.go  # Expression, Raw, Excluded, Cast, Any
 │   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery

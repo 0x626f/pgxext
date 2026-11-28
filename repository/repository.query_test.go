@@ -1904,3 +1904,125 @@ func TestDelete_WithRecursiveCTE(t *testing.T) {
 		t.Fatalf("rows affected = %d, want 1", affected)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Projection, ordering, paging and locking
+// ---------------------------------------------------------------------------
+
+func TestSelectBuildsProjectionOrderingPagingAndLocks(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	for name, test := range map[string]struct {
+		query *SelectQuery[testItem]
+		want  string
+	}{
+		"columns": {
+			repo.Select().Columns("id", "name"),
+			"SELECT id, name FROM items",
+		},
+		"omit": {
+			repo.Select().Omit("score", "category"),
+			"SELECT id, name FROM items",
+		},
+		"column expression": {
+			repo.Select().Columns("id").ColumnExpression("name", Raw("upper(name) || ?", "!")),
+			"SELECT id, upper(name) || $1 AS name FROM items",
+		},
+		"order by keys": {
+			repo.Select().OrderBy("score", DESC).OrderBy("id", ASC).Limit(5).Offset(10),
+			"SELECT id, name, score, category FROM items ORDER BY score DESC, id ASC LIMIT 5 OFFSET 10",
+		},
+		"lock": {
+			repo.Select().Where("id", Equals, 1).ForUpdate(),
+			"SELECT id, name, score, category FROM items WHERE id = $1 FOR UPDATE",
+		},
+		"lock of skip locked": {
+			repo.Select().Join("tags", "items.category", Equals, "t.label", "t").
+				Columns("id").Limit(3).ForNoKeyUpdate().Of("items").SkipLocked(),
+			"SELECT items.id FROM items INNER JOIN tags AS t ON items.category = t.label LIMIT 3 FOR NO KEY UPDATE OF items SKIP LOCKED",
+		},
+		"share nowait": {
+			repo.Select().Columns("id").ForShare().NoWait(),
+			"SELECT id FROM items FOR SHARE NOWAIT",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sql, _, err := test.query.Build()
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			if sql != test.want {
+				t.Fatalf("sql = %q\nwant  %q", sql, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectRejectsInvalidProjectionLocksAndJoins(t *testing.T) {
+	repo := NewRepository[testItem](nil, "items")
+	for name, query := range map[string]*SelectQuery[testItem]{
+		"unknown column":     repo.Select().Columns("missing"),
+		"unknown omit":       repo.Select().Omit("missing"),
+		"everything omitted": repo.Select().Columns("id").Omit("id"),
+		"invalid alias":      repo.Select().ColumnExpression("a b", Raw("1")),
+		"skip without lock":  repo.Select().SkipLocked(),
+		"invalid lock of":    repo.Select().ForUpdate().Of("items; DROP"),
+		"invalid join":       repo.Select().Join("tags", "items.category", Equals, "'x' OR TRUE"),
+		"invalid join alias": repo.Select().Join("tags", "items.category", Equals, "t.label", "t t"),
+		"unknown order":      repo.Select().OrderBy("score", ASC).OrderBy("missing", ASC),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := query.Build(); err == nil {
+				t.Fatal("Build accepted the query")
+			}
+		})
+	}
+}
+
+func TestSelectOmitLeavesOmittedFieldsZero(t *testing.T) {
+	ds := integrationDS(t)
+	setupDB(t, ds)
+	ctx := t.Context()
+	insertItem(t, ds, "a", 7, "secret")
+
+	repo := NewRepository[testItem](ds, "test_repo_items")
+	item, err := repo.Select().Omit("category").One(ctx)
+	if err != nil {
+		t.Fatalf("One: %v", err)
+	}
+	if item.Name != "a" || item.Score != 7 || item.Category != "" {
+		t.Fatalf("item = %+v, want name a, score 7, empty category", item)
+	}
+	items, err := repo.Select().Columns("name").ColumnExpression("score", Raw("score * ?", 2)).Execute(ctx)
+	if err != nil || len(items) != 1 || items[0].Score != 14 || items[0].ID != 0 {
+		t.Fatalf("Execute = %+v, %v; want score 14 and zero id", items, err)
+	}
+}
+
+func TestSelectSkipLockedSkipsRowsLockedByAnotherTransaction(t *testing.T) {
+	ds := integrationDS(t)
+	setupDB(t, ds)
+	ctx := t.Context()
+	insertItem(t, ds, "first", 1, "x")
+	insertItem(t, ds, "second", 2, "x")
+	repo := NewRepository[testItem](ds, "test_repo_items")
+
+	holder, err := ds.NewTransaction(ctx)
+	if err != nil {
+		t.Fatalf("NewTransaction: %v", err)
+	}
+	defer holder.Rollback(ctx)
+	locked, err := repo.Select().OrderBy("score", ASC).Limit(1).ForUpdate().Execute(ctx, holder)
+	if err != nil || len(locked) != 1 || locked[0].Name != "first" {
+		t.Fatalf("lock first = %+v, %v", locked, err)
+	}
+
+	claimer, err := ds.NewTransaction(ctx)
+	if err != nil {
+		t.Fatalf("NewTransaction: %v", err)
+	}
+	defer claimer.Rollback(ctx)
+	claimed, err := repo.Select().OrderBy("score", ASC).ForUpdate().SkipLocked().Execute(ctx, claimer)
+	if err != nil || len(claimed) != 1 || claimed[0].Name != "second" {
+		t.Fatalf("claim = %+v, %v; want only second", claimed, err)
+	}
+}

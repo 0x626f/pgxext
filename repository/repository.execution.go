@@ -59,6 +59,16 @@ func only[T any](results []*T) (*T, error) {
 	}
 }
 
+// collectEntities scans every row into T by column name. A lenient scan
+// leaves the fields of T without a column at their zero value, for queries
+// that select only some properties.
+func collectEntities[T any](rows pgx.Rows, lenient bool) ([]*T, error) {
+	if lenient {
+		return pgx.CollectRows(rows, pgx.RowToAddrOfStructByNameLax[T])
+	}
+	return pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[T])
+}
+
 // session runs statements on a transaction, or on the DataSource when the
 // caller gave none.
 type session struct {
