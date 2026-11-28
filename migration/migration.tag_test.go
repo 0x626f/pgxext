@@ -39,6 +39,7 @@ func TestParseTagRejectsInvalidOptions(t *testing.T) {
 		"enum name":            "type:Status[A]",
 		"type characters":      "type:text; DROP",
 		"type modifier sql":    "type:numeric(1) OR (true)",
+		"type word sql":        "type:int or true",
 		"reference shape":      "references:wallets",
 		"referential action":   "references:wallets(id);on_delete:explode",
 		"action without key":   "on_delete:cascade",

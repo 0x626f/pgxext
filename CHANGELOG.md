@@ -41,4 +41,5 @@
 - `repository.IEntity`, `WithSchema`, `QualifiedName`, `ValidateAddress`,
   `Repository.Name`.
 - `migration.Migrator` with the `migrate` struct tag, enum literal types,
-  `soft`/`force` type changes, `ErrLossyChange`, `Plan` and `WithSQLFile`.
+  `soft`/`force` type changes, `ErrLossyChange`, `ErrEnumInUse`, `Plan` and
+  `WithSQLFile`.

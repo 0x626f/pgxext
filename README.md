@@ -104,8 +104,10 @@ normalized type (`varchar(10)` to `varchar(20)`, `numeric(20,4)` to
 before anything runs: a shorter `varchar`/`char`/`bit`, a smaller `numeric`
 scale or fewer integer digits, a narrower integer, floating point to an exact
 type or to `real`, fewer fractional seconds, a timestamp to a date or time, an
-interval to a time or to fewer fields, a time without its zone, or `inet` to
-`cidr`. Other changes run without `USING`, so PostgreSQL's assignment cast
+interval to a time or to fewer fields, a time or timestamp without its zone,
+`inet` to `cidr`, `json` to `jsonb`, `character(n)` to another string type, or
+a string parsed into a type with a length, precision or interval fields
+(text `'1.239'` would become `numeric(5,2)` `1.24`). Other changes run without `USING`, so PostgreSQL's assignment cast
 rejects a value that does not fit. Without an assignment cast, a string column
 (text to integer) falls back to an explicit cast, whose input rejects values it
 cannot parse; any other source (integer to boolean) needs `force`, because its
@@ -121,17 +123,26 @@ schemas, enum types and tables, then renames, drops, adds and alters columns
 (type, default, nullability, identity) and replaces constraints until the
 catalog matches the entities. PostgreSQL normalizes the desired definitions
 through a temporary table, so an unchanged entity plans nothing. Enum labels
-are appended in place; removing or reordering labels, or using a new label in a
-default or check of the same run, recreates the type. Before any column
+are appended in place; removing or reordering labels, or using a new label in
+the same run (in a default, a check or a column converted to the type),
+recreates the type and converts every column of the run that uses it, arrays
+and `type:`-declared columns included. A table outside the run that uses the
+type makes `Up` fail with `ErrEnumInUse` before anything changes. Before any column
 changes, `Up` drops the constraints in the way across every table, foreign keys
-first: those no longer declared, those whose definition changes and those on a
-column whose type changes. It adds the declared ones back afterwards and
-restores foreign keys of tables outside the run as they were. Constraints are
+first: those no longer declared, those whose definition changes, those on a
+column whose type changes and the foreign keys that depend on a released key.
+Definitions compare under the columns' current names, so a `was:` rename alone
+keeps its constraints. It adds the declared ones back afterwards and restores
+foreign keys of tables outside the run as they were, following renamed
+columns. Adding `identity` to a column with rows moves its sequence past the
+stored values. Constraints are
 named the way PostgreSQL names them (`accounts_pkey`, `accounts_login_key`,
 `accounts_balance_check`, `sessions_account_id_fkey`), and foreign keys are
 added once every table exists, so entities can be passed in any order. An
 unqualified `references` table is in the entity's schema. Schema and table
-names must be lowercase identifiers.
+names must be lowercase identifiers. Every name a statement writes is quoted
+the way the server's `quote_ident` quotes it, so keywords (`order`, `user`)
+and mixed-case names read from the catalog are written exactly.
 
 `Up` drops columns and constraints that the entity no longer declares, with
 their data; review `PlanUp` before running it against data you keep. A new
@@ -471,6 +482,7 @@ github.com/0x626f/pgxext
 │   ├── migration.inference.go  # Go type → SQL type and nullability
 │   ├── migration.migrator.go  # Migrator, NewMigrator, WithSQLFile, Up, Down, PlanUp, PlanDown
 │   ├── migration.model.go  # entity → table model, constraint naming
+│   ├── migration.namer.go  # identifier quoting as the server's quote_ident
 │   ├── migration.plan.go  # Plan
 │   ├── migration.tag.go  # migrate tag parsing
 │   └── migration.types.go  # TagName, errors

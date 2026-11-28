@@ -29,8 +29,10 @@ type columnTag struct {
 var (
 	identifierPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 	referencePattern  = regexp.MustCompile(`^([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\(([a-z_][a-z0-9_]*)\)$`)
-	// sqlTypePattern is the grammar of a type name; modifiers take only digits.
-	sqlTypePattern    = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?( [a-z_][a-z0-9_]*)*(\(\d+( ?, ?\d+)?\))?( [a-z_][a-z0-9_]*)*(\[\d*\])*$`)
+	// sqlTypePattern is the grammar of a type name, the same as repository's
+	// Cast: precision, varying, time zone and interval fields are the only words
+	// after the name, and modifiers take only digits.
+	sqlTypePattern    = regexp.MustCompile(`(?i)^(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*(?: (?:precision|varying))?(?:\(\d+(?: ?, ?\d+)?\))?(?: (?:with|without) time zone)?(?: (?:year|month|day|hour|minute|second)(?: to (?:month|hour|minute|second))?(?:\(\d+\))?)?(?:\[\d*\])*$`)
 	referentialAction = []string{"CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"}
 )
 

@@ -46,6 +46,9 @@ var (
 	// ErrLossyChange is returned by Up and PlanUp for a type change that can
 	// truncate or round stored values, on a column without the force option.
 	ErrLossyChange = errors.New("migration: lossy type change")
+	// ErrEnumInUse is returned when an enum type must be recreated while a
+	// table outside the run uses it.
+	ErrEnumInUse = errors.New("migration: enum type used outside the run")
 	// ErrNilDataSource is returned by a Migrator created without a DataSource.
 	ErrNilDataSource = errors.New("migration: nil data source")
 )

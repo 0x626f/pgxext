@@ -37,6 +37,8 @@ func TestExpressionRenderRejectsPlaceholderMismatch(t *testing.T) {
 		"more arguments":    Raw("?", 1, 2),
 		"invalid cast":      Cast(1, "uuid; DROP TABLE x"),
 		"cast injection":    Cast(1, "int) OR (true"),
+		"word injection":    Cast(1, "int or true"),
+		"union injection":   Any([]int{1}, "text union select passwd from pg_shadow"),
 		"invalid any":       Any([]int{1}, ""),
 		"invalid excluded":  Excluded("a.b"),
 	} {
@@ -59,6 +61,10 @@ func TestExpressionHelpersRenderTheirSQL(t *testing.T) {
 		"typed":    {Cast(1, "numeric(78, 0)"), "$1::numeric(78, 0)"},
 		"time":     {Cast("x", "timestamp(3) with time zone"), "$1::timestamp(3) with time zone"},
 		"array":    {Any([]string{"a"}, "app.status[]"), "ANY($1::app.status[])"},
+		"double":   {Cast(1, "double precision"), "$1::double precision"},
+		"varying":  {Cast("a", "character varying(10)[]"), "$1::character varying(10)[]"},
+		"interval": {Cast("1 day", "interval day to second(3)"), "$1::interval day to second(3)"},
+		"bits":     {Cast("1", "bit varying(8)"), "$1::bit varying(8)"},
 		"excluded": {Excluded("name"), "EXCLUDED.name"},
 		"raw":      {Raw("NOW()"), "NOW()"},
 	} {

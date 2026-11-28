@@ -72,12 +72,12 @@ func TestNewTableModelMapsColumnsAndConstraints(t *testing.T) {
 		t.Fatalf("columns = %+v, want %d", model.columns, len(want))
 	}
 	for index, column := range model.columns {
-		if got := column.definition(); got != want[index] {
+		if got := column.definition(namer{}); got != want[index] {
 			t.Fatalf("column %d = %q, want %q", index, got, want[index])
 		}
 	}
-	constraints := model.constraints()
-	wantConstraints := []constraintModel{
+	constraints := model.constraints(namer{})
+	wantConstraints := [][3]string{
 		{"models_pkey", "p", "PRIMARY KEY (id, tenant)"},
 		{"models_note_check", "c", "CHECK (length(note) < 100)"},
 		{"models_owner_id_key", "u", "UNIQUE (owner_id)"},
@@ -87,8 +87,8 @@ func TestNewTableModelMapsColumnsAndConstraints(t *testing.T) {
 		t.Fatalf("constraints = %+v", constraints)
 	}
 	for index, constraint := range constraints {
-		if constraint != wantConstraints[index] {
-			t.Fatalf("constraint %d = %+v, want %+v", index, constraint, wantConstraints[index])
+		if got := [3]string{constraint.name, constraint.kind, constraint.definition}; got != wantConstraints[index] {
+			t.Fatalf("constraint %d = %q, want %q", index, got, wantConstraints[index])
 		}
 	}
 	if enums := model.enums(); len(enums) != 1 || enums[0].qualifiedName() != "app.state" || enums[0].labelsSQL() != "'OPEN', 'CLOSED'" {
@@ -144,5 +144,24 @@ func (mixedCaseEntity) Schema() string { return "" }
 func TestNewTableModelRequiresLowercaseAddresses(t *testing.T) {
 	if _, err := newTableModel(mixedCaseEntity{}); !errors.Is(err, ErrInvalidEntity) {
 		t.Fatalf("mixed-case table: err = %v, want ErrInvalidEntity", err)
+	}
+}
+
+func TestNamerQuotesKeywordsAndNonLowercaseNames(t *testing.T) {
+	names := namer{keywords: map[string]struct{}{"order": {}, "user": {}}}
+	for name, want := range map[string]string{
+		"plain":       "plain",
+		"order":       `"order"`,
+		"Name":        `"Name"`,
+		`we"ird`:      `"we""ird"`,
+		"with space":  `"with space"`,
+		"_underscore": "_underscore",
+	} {
+		if got := names.quote(name); got != want {
+			t.Fatalf("quote(%q) = %s, want %s", name, got, want)
+		}
+	}
+	if got := names.qualified("user", "order"); got != `"user"."order"` {
+		t.Fatalf("qualified = %s", got)
 	}
 }

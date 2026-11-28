@@ -30,6 +30,9 @@ type liveConstraint struct {
 	table      string
 	target     string
 	referenced []string
+	// index is the index a primary key or unique constraint owns, or the
+	// one a foreign key depends on.
+	index int64
 }
 
 // constraintColumns selects a constraint's covered and referenced column
@@ -40,12 +43,13 @@ const constraintColumns = `c.conname, c.contype::text, pg_get_constraintdef(c.oi
        c.conrelid::regclass::text,
        CASE WHEN c.confrelid = 0 THEN '' ELSE c.confrelid::regclass::text END,
        ARRAY(SELECT a.attname::text FROM unnest(c.confkey) AS key(attnum)
-             JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = key.attnum)`
+             JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = key.attnum),
+       c.conindid::bigint`
 
 func scanConstraint(row pgx.CollectableRow) (liveConstraint, error) {
 	var constraint liveConstraint
 	err := row.Scan(&constraint.name, &constraint.kind, &constraint.definition, &constraint.columns,
-		&constraint.table, &constraint.target, &constraint.referenced)
+		&constraint.table, &constraint.target, &constraint.referenced, &constraint.index)
 	return constraint, err
 }
 
@@ -151,4 +155,59 @@ func relationName(ctx context.Context, tx pgx.Tx, name string) (string, bool, er
 		return "", false, nil
 	}
 	return *rendered, true, nil
+}
+
+// readKeywords returns the server's keywords that quote_ident quotes: every
+// category but unreserved.
+func readKeywords(ctx context.Context, tx pgx.Tx) (map[string]struct{}, error) {
+	rows, err := tx.Query(ctx, `SELECT word FROM pg_get_keywords() WHERE catcode <> 'U'`)
+	if err != nil {
+		return nil, err
+	}
+	words, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	keywords := make(map[string]struct{}, len(words))
+	for _, word := range words {
+		keywords[word] = struct{}{}
+	}
+	return keywords, nil
+}
+
+// renderType returns the type name as format_type renders it, and whether
+// the type exists.
+func renderType(ctx context.Context, tx pgx.Tx, name string) (string, bool, error) {
+	var rendered *string
+	if err := tx.QueryRow(ctx, `SELECT to_regtype($1)::text`, name).Scan(&rendered); err != nil {
+		return "", false, err
+	}
+	if rendered == nil {
+		return "", false, nil
+	}
+	return *rendered, true, nil
+}
+
+// typeUser is a column whose type is a given type or an array of it.
+type typeUser struct {
+	table  string
+	column string
+}
+
+// readTypeUsers returns the columns, of any relation, whose type is name or
+// an array of it.
+func readTypeUsers(ctx context.Context, tx pgx.Tx, name string) ([]typeUser, error) {
+	rows, err := tx.Query(ctx, `SELECT a.attrelid::regclass::text, a.attname::text
+FROM pg_type t
+JOIN pg_attribute a ON a.atttypid IN (t.oid, t.typarray) AND a.attnum > 0 AND NOT a.attisdropped
+WHERE t.oid = to_regtype($1)
+ORDER BY 1, 2`, name)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (typeUser, error) {
+		var user typeUser
+		err := row.Scan(&user.table, &user.column)
+		return user, err
+	})
 }

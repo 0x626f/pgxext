@@ -132,11 +132,13 @@ func expressionProperties(values ...any) []Property {
 	return properties
 }
 
-// sqlTypePattern is the grammar of a type name: words, optionally schema
-// qualified, with an optional (n) or (n, m) modifier, trailing words and array
-// dimensions: uuid, text[], numeric(78, 0), timestamp(3) with time zone,
-// schema.type. Modifiers take only digits, so no other SQL can follow.
-var sqlTypePattern = regexp.MustCompile(`(?i)^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?( [a-z_][a-z0-9_]*)*(\(\d+( ?, ?\d+)?\))?( [a-z_][a-z0-9_]*)*(\[\d*\])*$`)
+// sqlTypePattern is the grammar of a type name: an optionally schema
+// qualified name, then only the words SQL type names use (precision,
+// varying, with or without time zone, interval fields), a digits-only (n) or
+// (n, m) modifier and array dimensions: uuid, double precision,
+// character varying(10)[], numeric(78, 0), timestamp(3) with time zone,
+// interval day to second(3), schema.type. No other SQL can follow.
+var sqlTypePattern = regexp.MustCompile(`(?i)^(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*(?: (?:precision|varying))?(?:\(\d+(?: ?, ?\d+)?\))?(?: (?:with|without) time zone)?(?: (?:year|month|day|hour|minute|second)(?: to (?:month|hour|minute|second))?(?:\(\d+\))?)?(?:\[\d*\])*$`)
 
 // isSQLType reports whether sqlType is a type name by sqlTypePattern.
 func isSQLType(sqlType string) bool {

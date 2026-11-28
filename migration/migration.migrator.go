@@ -105,7 +105,11 @@ func (migrator *Migrator) run(
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
 		return nil, err
 	}
-	sync := &synchronizer{tx: tx, plan: &Plan{}}
+	keywords, err := readKeywords(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	sync := &synchronizer{tx: tx, plan: &Plan{}, names: namer{keywords: keywords}, replacedTypes: map[string]struct{}{}}
 	if err := direction(sync, ctx, models); err != nil {
 		return nil, err
 	}
@@ -149,15 +153,26 @@ func newTableModels(entities []repository.IEntity) ([]tableModel, error) {
 
 // synchronizer runs one migration in tx, recording every changing statement.
 type synchronizer struct {
-	tx   pgx.Tx
-	plan *Plan
+	tx    pgx.Tx
+	plan  *Plan
+	names namer
 	// replaced are the renamed enum types to drop once their columns moved
-	// to the recreated type.
+	// to the recreated type, as statements write them.
 	replaced []string
+	// replacedTypes are the renamed enum types as format_type renders them,
+	// so that their columns convert to the new type through text.
+	replacedTypes map[string]struct{}
 	// restore are foreign keys of tables outside the run that were dropped
-	// because a column they reference changes type; they are added back as
-	// they were once the columns changed.
-	restore []liveConstraint
+	// with a constraint or column they depend on; they are added back once
+	// the columns changed.
+	restore []restoredKey
+}
+
+// restoredKey is a foreign key of a table outside the run to add back, with
+// the renames of the referenced table's columns.
+type restoredKey struct {
+	constraint liveConstraint
+	renames    map[string]string
 }
 
 // apply records and runs a changing statement.
@@ -187,8 +202,10 @@ func (sync *synchronizer) up(ctx context.Context, models []tableModel) error {
 	if err := sync.constraints(ctx, models); err != nil {
 		return err
 	}
-	for _, constraint := range sync.restore {
-		if err := sync.apply(ctx, "ALTER TABLE "+constraint.table+" ADD CONSTRAINT "+constraint.name+" "+constraint.definition); err != nil {
+	for _, key := range sync.restore {
+		definition := sync.renameReferences(key.constraint, key.renames)
+		statement := "ALTER TABLE " + key.constraint.table + " ADD CONSTRAINT " + sync.names.quote(key.constraint.name) + " " + definition
+		if err := sync.apply(ctx, statement); err != nil {
 			return err
 		}
 	}
@@ -200,48 +217,75 @@ func (sync *synchronizer) up(ctx context.Context, models []tableModel) error {
 	return nil
 }
 
+// renameReferences rewrites the referenced columns of a foreign key
+// definition that the run renamed.
+func (sync *synchronizer) renameReferences(constraint liveConstraint, renames map[string]string) string {
+	renamed := false
+	columns := make([]string, len(constraint.referenced))
+	for index, column := range constraint.referenced {
+		columns[index] = column
+		if name, ok := renames[column]; ok {
+			columns[index], renamed = name, true
+		}
+	}
+	if !renamed {
+		return constraint.definition
+	}
+	marker := "REFERENCES " + constraint.target + "("
+	head, rest, ok := strings.Cut(constraint.definition, marker)
+	if !ok {
+		return constraint.definition
+	}
+	_, tail, ok := strings.Cut(rest, ")")
+	if !ok {
+		return constraint.definition
+	}
+	return head + marker + sync.names.list(columns) + ")" + tail
+}
+
 // down drops the foreign keys between the entities' tables, so the tables
 // can be dropped in any order, then the tables in reverse order and the enum
 // types no column uses any more.
 func (sync *synchronizer) down(ctx context.Context, models []tableModel) error {
-	existing := map[string]bool{}
+	existing := map[string]struct{}{}
 	var present []tableModel
 	for _, model := range models {
-		name, exists, err := relationName(ctx, sync.tx, model.name())
+		name, exists, err := relationName(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
 		if exists {
-			existing[name] = true
+			existing[name] = struct{}{}
 			present = append(present, model)
 		}
 	}
 	for _, model := range present {
-		live, err := readConstraints(ctx, sync.tx, model.name())
+		live, err := readConstraints(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
 		for _, constraint := range live {
-			if constraint.kind == "f" && constraint.target != constraint.table && existing[constraint.target] {
-				if err := sync.apply(ctx, "ALTER TABLE "+model.name()+" DROP CONSTRAINT "+constraint.name); err != nil {
+			_, managed := existing[constraint.target]
+			if constraint.kind == "f" && constraint.target != constraint.table && managed {
+				if err := sync.apply(ctx, "ALTER TABLE "+constraint.table+" DROP CONSTRAINT "+sync.names.quote(constraint.name)); err != nil {
 					return err
 				}
 			}
 		}
 	}
 	for _, model := range slices.Backward(present) {
-		if err := sync.apply(ctx, "DROP TABLE "+model.name()); err != nil {
+		if err := sync.apply(ctx, "DROP TABLE "+model.sqlName(sync.names)); err != nil {
 			return err
 		}
 	}
-	dropped := map[string]bool{}
+	dropped := map[string]struct{}{}
 	for _, model := range models {
 		for _, enum := range model.enums() {
-			name := enum.qualifiedName()
-			if dropped[name] {
+			if _, done := dropped[enum.qualifiedName()]; done {
 				continue
 			}
-			dropped[name] = true
+			dropped[enum.qualifiedName()] = struct{}{}
+			name := enum.sqlName(sync.names)
 			_, exists, err := readEnum(ctx, sync.tx, name)
 			if err != nil {
 				return err
@@ -265,18 +309,18 @@ func (sync *synchronizer) down(ctx context.Context, models []tableModel) error {
 
 // schemas creates the schemas of the tables that do not exist yet.
 func (sync *synchronizer) schemas(ctx context.Context, models []tableModel) error {
-	seen := map[string]bool{}
+	seen := map[string]struct{}{}
 	for _, model := range models {
-		if model.schema == "" || seen[model.schema] {
+		if _, done := seen[model.schema]; model.schema == "" || done {
 			continue
 		}
-		seen[model.schema] = true
+		seen[model.schema] = struct{}{}
 		exists, err := schemaExists(ctx, sync.tx, model.schema)
 		if err != nil {
 			return err
 		}
 		if !exists {
-			if err := sync.apply(ctx, "CREATE SCHEMA "+model.schema); err != nil {
+			if err := sync.apply(ctx, "CREATE SCHEMA "+sync.names.quote(model.schema)); err != nil {
 				return err
 			}
 		}
@@ -285,18 +329,18 @@ func (sync *synchronizer) schemas(ctx context.Context, models []tableModel) erro
 }
 
 // enums creates missing enum types and appends new labels. A type whose
-// labels were removed or reordered, or whose new labels a default or check
-// uses, is renamed and recreated; its columns move to the new type when their
-// tables synchronize, and the old type is dropped last.
+// labels were removed or reordered, or whose new labels this run uses (in a
+// default, a check or a column converted to the type), is renamed and
+// recreated; every column of the run that uses it moves to the new type, and
+// the old type is dropped last.
 func (sync *synchronizer) enums(ctx context.Context, models []tableModel) error {
-	seen := map[string]bool{}
+	seen := map[string]struct{}{}
 	for _, model := range models {
 		for _, enum := range model.enums() {
-			name := enum.qualifiedName()
-			if seen[name] {
+			if _, done := seen[enum.qualifiedName()]; done {
 				continue
 			}
-			seen[name] = true
+			seen[enum.qualifiedName()] = struct{}{}
 			if err := sync.enum(ctx, enum, models); err != nil {
 				return err
 			}
@@ -306,120 +350,224 @@ func (sync *synchronizer) enums(ctx context.Context, models []tableModel) error 
 }
 
 func (sync *synchronizer) enum(ctx context.Context, enum enumModel, models []tableModel) error {
-	name := enum.qualifiedName()
+	name := enum.sqlName(sync.names)
 	labels, exists, err := readEnum(ctx, sync.tx, name)
 	if err != nil {
 		return err
 	}
-	switch {
-	case !exists:
+	if !exists {
 		return sync.apply(ctx, "CREATE TYPE "+name+" AS ENUM ("+enum.labelsSQL()+")")
-	case slices.Equal(labels, enum.labels):
+	}
+	if slices.Equal(labels, enum.labels) {
 		return nil
-	case len(labels) < len(enum.labels) && slices.Equal(labels, enum.labels[:len(labels)]) &&
-		!slices.ContainsFunc(enum.labels[len(labels):], func(label string) bool { return labelReferenced(models, label) }):
-		for _, label := range enum.labels[len(labels):] {
-			if err := sync.apply(ctx, "ALTER TYPE "+name+" ADD VALUE "+quoteLiteral(label)); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		replaced := enum.name + "_replaced"
-		replaced = replaced[:min(len(replaced), maxIdentifier)]
-		if err := sync.apply(ctx, "ALTER TYPE "+name+" RENAME TO "+replaced); err != nil {
+	}
+	appended := len(labels) < len(enum.labels) && slices.Equal(labels, enum.labels[:len(labels)])
+	if appended {
+		used, err := sync.labelsUsed(ctx, enum, models, enum.labels[len(labels):])
+		if err != nil {
 			return err
 		}
-		sync.replaced = append(sync.replaced, repository.QualifiedName(enum.schema, replaced))
-		return sync.apply(ctx, "CREATE TYPE "+name+" AS ENUM ("+enum.labelsSQL()+")")
+		if !used {
+			for _, label := range enum.labels[len(labels):] {
+				if err := sync.apply(ctx, "ALTER TYPE "+name+" ADD VALUE "+quoteLiteral(label)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	}
+	if err := sync.requireManagedUsers(ctx, name, models); err != nil {
+		return err
+	}
+	replaced := enum.name + "_replaced"
+	replaced = replaced[:min(len(replaced), maxIdentifier)]
+	if err := sync.apply(ctx, "ALTER TYPE "+name+" RENAME TO "+sync.names.quote(replaced)); err != nil {
+		return err
+	}
+	replacedName := sync.names.qualified(enum.schema, replaced)
+	rendered, _, err := renderType(ctx, sync.tx, replacedName)
+	if err != nil {
+		return err
+	}
+	sync.replaced = append(sync.replaced, replacedName)
+	sync.replacedTypes[rendered] = struct{}{}
+	return sync.apply(ctx, "CREATE TYPE "+name+" AS ENUM ("+enum.labelsSQL()+")")
 }
 
-// labelReferenced reports whether a default or check of any model writes
-// label as a literal. A label that ALTER TYPE … ADD VALUE adds cannot be used
-// in the same transaction (SQLSTATE 55P04), so such a type is recreated.
-func labelReferenced(models []tableModel, label string) bool {
-	literal := quoteLiteral(label)
-	for _, model := range models {
-		for _, column := range model.columns {
-			if strings.Contains(column.defaultSQL, literal) || strings.Contains(column.check, literal) {
-				return true
+// labelsUsed reports whether the run uses one of the labels that ALTER TYPE
+// … ADD VALUE would add: a label added in a transaction cannot be used in it
+// (SQLSTATE 55P04). A default or check writing the label, or an existing
+// column converted to the type from another type, uses it.
+func (sync *synchronizer) labelsUsed(ctx context.Context, enum enumModel, models []tableModel, added []string) (bool, error) {
+	for _, label := range added {
+		literal := quoteLiteral(label)
+		for _, model := range models {
+			for _, column := range model.columns {
+				if strings.Contains(column.defaultSQL, literal) || strings.Contains(column.check, literal) {
+					return true, nil
+				}
 			}
 		}
 	}
-	return false
+	rendered, _, err := renderType(ctx, sync.tx, enum.sqlName(sync.names))
+	if err != nil {
+		return false, err
+	}
+	for _, model := range models {
+		exists, err := tableExists(ctx, sync.tx, model.sqlName(sync.names))
+		if err != nil || !exists {
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		columns, err := readColumns(ctx, sync.tx, model.sqlName(sync.names))
+		if err != nil {
+			return false, err
+		}
+		for _, column := range model.columns {
+			if column.enum == nil || column.enum.qualifiedName() != enum.qualifiedName() {
+				continue
+			}
+			index := slices.IndexFunc(columns, func(live liveColumn) bool {
+				return live.name == column.name || column.was != "" && live.name == column.was
+			})
+			if index >= 0 && columns[index].sqlType != rendered {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// requireManagedUsers fails with ErrEnumInUse when a relation outside the run
+// has a column of the enum type: recreating the type would leave it on the
+// old type, which the run drops.
+func (sync *synchronizer) requireManagedUsers(ctx context.Context, name string, models []tableModel) error {
+	managed := map[string]struct{}{}
+	for _, model := range models {
+		rendered, exists, err := relationName(ctx, sync.tx, model.sqlName(sync.names))
+		if err != nil {
+			return err
+		}
+		if exists {
+			managed[rendered] = struct{}{}
+		}
+	}
+	users, err := readTypeUsers(ctx, sync.tx, name)
+	if err != nil {
+		return err
+	}
+	var outside []string
+	for _, user := range users {
+		if _, ok := managed[user.table]; !ok {
+			outside = append(outside, user.table+"."+user.column)
+		}
+	}
+	if len(outside) > 0 {
+		return fmt.Errorf("%w: recreating %s needs %s converted; pass their entities to the run or convert them first",
+			ErrEnumInUse, name, strings.Join(outside, ", "))
+	}
+	return nil
 }
 
 // release drops, before any column changes, the constraints that would stand
 // in the way: those the entities no longer declare, those whose definition
-// changes, and those that cover or reference a column whose type changes,
-// including foreign keys of other tables. Foreign keys go first, across every
-// table, so a key never outlives the constraint it depends on. The
+// changes, those that cover or reference a column whose type changes, and the
+// foreign keys that depend on a released primary key or unique constraint.
+// Definitions compare under the columns' current names, so a rename alone
+// keeps its constraints. Foreign keys go first, across every table. The
 // constraints phase adds the declared constraints back; foreign keys of
 // tables outside the run are restored as they were.
 func (sync *synchronizer) release(ctx context.Context, models []tableModel) error {
 	type table struct {
 		name        string
-		changed     map[string]bool
+		changed     map[string]struct{}
+		renames     map[string]string
+		live        []liveConstraint
 		referencing []liveConstraint
 	}
 	var tables []table
-	managed := map[string]bool{}
+	managed := map[string]struct{}{}
+	released := map[int64]struct{}{}
+	seen := map[string]struct{}{}
 	var drops []liveConstraint
-	seen := map[string]bool{}
 	drop := func(constraint liveConstraint) bool {
 		key := constraint.table + "\x00" + constraint.name
-		if seen[key] {
+		if _, done := seen[key]; done {
 			return false
 		}
-		seen[key] = true
+		seen[key] = struct{}{}
 		drops = append(drops, constraint)
+		if constraint.kind == "p" || constraint.kind == "u" {
+			released[constraint.index] = struct{}{}
+		}
 		return true
+	}
+	touches := func(columns []string, changed map[string]struct{}) bool {
+		return slices.ContainsFunc(columns, func(column string) bool {
+			_, ok := changed[column]
+			return ok
+		})
 	}
 
 	for _, model := range models {
-		name, exists, err := relationName(ctx, sync.tx, model.name())
+		name, exists, err := relationName(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
 		if !exists {
 			continue
 		}
-		managed[name] = true
-		changed, err := sync.changedColumns(ctx, model)
+		managed[name] = struct{}{}
+		columns, err := readColumns(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
-		desired := model.constraints()
-		normalized, err := sync.normalizeConstraints(ctx, model, desired, false)
+		current, renames := model.currentView(columns)
+		changed, err := sync.changedColumns(ctx, model, current, columns)
 		if err != nil {
 			return err
 		}
-		live, err := readConstraints(ctx, sync.tx, model.name())
+		desired := model.constraints(sync.names)
+		viewed := current.constraints(sync.names)
+		for index := range desired {
+			desired[index].definition, desired[index].column = viewed[index].definition, viewed[index].column
+		}
+		normalized, err := sync.normalizeConstraints(ctx, current, desired, false)
+		if err != nil {
+			return err
+		}
+		live, err := readConstraints(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
 		for _, constraint := range live {
 			declared := slices.ContainsFunc(desired, func(wanted constraintModel) bool { return wanted.name == constraint.name })
-			retyped := slices.ContainsFunc(constraint.columns, func(column string) bool { return changed[column] }) ||
-				constraint.target == name && slices.ContainsFunc(constraint.referenced, func(column string) bool { return changed[column] })
+			retyped := touches(constraint.columns, changed) || constraint.target == name && touches(constraint.referenced, changed)
 			if !declared || normalized[constraint.name] != constraint.definition || retyped {
 				drop(constraint)
 			}
 		}
-		referencing, err := readReferencingKeys(ctx, sync.tx, model.name())
+		referencing, err := readReferencingKeys(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
-		tables = append(tables, table{name: name, changed: changed, referencing: referencing})
+		tables = append(tables, table{name: name, changed: changed, renames: renames, live: live, referencing: referencing})
 	}
 	for _, item := range tables {
+		for _, constraint := range item.live {
+			if _, depends := released[constraint.index]; constraint.kind == "f" && depends {
+				drop(constraint)
+			}
+		}
 		for _, constraint := range item.referencing {
-			if !slices.ContainsFunc(constraint.referenced, func(column string) bool { return item.changed[column] }) {
+			_, depends := released[constraint.index]
+			if !depends && !touches(constraint.referenced, item.changed) {
 				continue
 			}
-			if drop(constraint) && !managed[constraint.table] {
-				sync.restore = append(sync.restore, constraint)
+			if _, inRun := managed[constraint.table]; drop(constraint) && !inRun {
+				sync.restore = append(sync.restore, restoredKey{constraint: constraint, renames: item.renames})
 			}
 		}
 	}
@@ -428,36 +576,43 @@ func (sync *synchronizer) release(ctx context.Context, models []tableModel) erro
 		return boolOrder(left.kind != "f", right.kind != "f")
 	})
 	for _, constraint := range drops {
-		if err := sync.apply(ctx, "ALTER TABLE "+constraint.table+" DROP CONSTRAINT "+constraint.name); err != nil {
+		if err := sync.apply(ctx, "ALTER TABLE "+constraint.table+" DROP CONSTRAINT "+sync.names.quote(constraint.name)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// changedColumns returns the live names of the existing table's columns whose
-// type the entity changes; a renamed column is found by its previous name.
-func (sync *synchronizer) changedColumns(ctx context.Context, model tableModel) (map[string]bool, error) {
-	columns, err := readColumns(ctx, sync.tx, model.name())
-	if err != nil {
-		return nil, err
+// currentView returns the model with every column the run renames under its
+// current name, and the renames from current to declared names.
+func (model tableModel) currentView(live []liveColumn) (tableModel, map[string]string) {
+	exists := func(name string) bool {
+		return slices.ContainsFunc(live, func(column liveColumn) bool { return column.name == name })
 	}
-	live := map[string]liveColumn{}
-	for _, column := range columns {
-		live[column.name] = column
+	view := model
+	view.columns = slices.Clone(model.columns)
+	renames := map[string]string{}
+	for index, column := range view.columns {
+		if column.was != "" && !exists(column.name) && exists(column.was) {
+			renames[column.was] = column.name
+			view.columns[index].name = column.was
+		}
 	}
+	return view, renames
+}
+
+// changedColumns returns the current names of the existing table's columns
+// whose type the entity changes. current is the model under current names.
+func (sync *synchronizer) changedColumns(ctx context.Context, model, current tableModel, columns []liveColumn) (map[string]struct{}, error) {
 	probed, err := sync.probeColumns(ctx, model)
 	if err != nil {
 		return nil, err
 	}
-	changed := map[string]bool{}
-	for _, column := range model.columns {
-		current, ok := live[column.name]
-		if !ok && column.was != "" {
-			current, ok = live[column.was]
-		}
-		if ok && current.sqlType != probed[column.name].sqlType {
-			changed[current.name] = true
+	changed := map[string]struct{}{}
+	for index, column := range current.columns {
+		live := slices.IndexFunc(columns, func(existing liveColumn) bool { return existing.name == column.name })
+		if live >= 0 && columns[live].sqlType != probed[model.columns[index].name].sqlType {
+			changed[column.name] = struct{}{}
 		}
 	}
 	return changed, nil
@@ -466,7 +621,7 @@ func (sync *synchronizer) changedColumns(ctx context.Context, model tableModel) 
 // table creates a missing table with its columns and non-foreign-key
 // constraints, or synchronizes the columns of an existing one.
 func (sync *synchronizer) table(ctx context.Context, model tableModel) error {
-	exists, err := tableExists(ctx, sync.tx, model.name())
+	exists, err := tableExists(ctx, sync.tx, model.sqlName(sync.names))
 	if err != nil {
 		return err
 	}
@@ -475,19 +630,20 @@ func (sync *synchronizer) table(ctx context.Context, model tableModel) error {
 	}
 	var parts []string
 	for _, column := range model.columns {
-		parts = append(parts, column.definition())
+		parts = append(parts, column.definition(sync.names))
 	}
-	for _, constraint := range model.constraints() {
+	for _, constraint := range model.constraints(sync.names) {
 		if constraint.kind != "f" {
-			parts = append(parts, "CONSTRAINT "+constraint.name+" "+constraint.definition)
+			parts = append(parts, "CONSTRAINT "+sync.names.quote(constraint.name)+" "+constraint.definition)
 		}
 	}
-	return sync.apply(ctx, "CREATE TABLE "+model.name()+" ("+strings.Join(parts, ", ")+")")
+	return sync.apply(ctx, "CREATE TABLE "+model.sqlName(sync.names)+" ("+strings.Join(parts, ", ")+")")
 }
 
 // columns renames, drops, adds and alters the columns of an existing table.
 func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
-	columns, err := readColumns(ctx, sync.tx, model.name())
+	table := model.sqlName(sync.names)
+	columns, err := readColumns(ctx, sync.tx, table)
 	if err != nil {
 		return err
 	}
@@ -499,7 +655,7 @@ func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
 	if err != nil {
 		return err
 	}
-	table := "ALTER TABLE " + model.name()
+	alter := "ALTER TABLE " + table
 
 	for _, column := range model.columns {
 		_, current := live[column.name]
@@ -507,7 +663,7 @@ func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
 		if column.was == "" || current || !renamed {
 			continue
 		}
-		if err := sync.apply(ctx, table+" RENAME COLUMN "+column.was+" TO "+column.name); err != nil {
+		if err := sync.apply(ctx, alter+" RENAME COLUMN "+sync.names.quote(column.was)+" TO "+sync.names.quote(column.name)); err != nil {
 			return err
 		}
 		previous.name = column.name
@@ -518,7 +674,7 @@ func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
 		_, kept := live[column.name]
 		declared := slices.ContainsFunc(model.columns, func(wanted columnModel) bool { return wanted.name == column.name })
 		if kept && !declared {
-			if err := sync.apply(ctx, table+" DROP COLUMN "+column.name); err != nil {
+			if err := sync.apply(ctx, alter+" DROP COLUMN "+sync.names.quote(column.name)); err != nil {
 				return err
 			}
 		}
@@ -526,12 +682,12 @@ func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
 	for _, column := range model.columns {
 		current, ok := live[column.name]
 		if !ok {
-			if err := sync.apply(ctx, table+" ADD COLUMN "+column.definition()); err != nil {
+			if err := sync.apply(ctx, alter+" ADD COLUMN "+column.definition(sync.names)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := sync.alterColumn(ctx, model.name(), column, current, probed[column.name]); err != nil {
+		if err := sync.alterColumn(ctx, model, column, current, probed[column.name]); err != nil {
 			return err
 		}
 	}
@@ -541,13 +697,15 @@ func (sync *synchronizer) columns(ctx context.Context, model tableModel) error {
 // alterColumn changes current into wanted, the column as the probe normalized
 // it: the type first, then identity is dropped, the default and nullability
 // change, and identity is added last, once the column has no default and is
-// NOT NULL as identity requires.
-func (sync *synchronizer) alterColumn(ctx context.Context, table string, column columnModel, current, wanted liveColumn) error {
-	alter := "ALTER TABLE " + table + " ALTER COLUMN " + column.name
+// NOT NULL as identity requires, with its sequence past the stored values.
+func (sync *synchronizer) alterColumn(ctx context.Context, model tableModel, column columnModel, current, wanted liveColumn) error {
+	table := model.sqlName(sync.names)
+	alter := "ALTER TABLE " + table + " ALTER COLUMN " + sync.names.quote(column.name)
 	if current.sqlType != wanted.sqlType {
-		if reason, lossy := lossyConversion(current.sqlType, wanted.sqlType); lossy && !column.force {
+		_, replacedEnum := sync.replacedTypes[parseTypeName(current.sqlType).base]
+		if reason, lossy := lossyConversion(current.sqlType, wanted.sqlType); lossy && !column.force && !replacedEnum {
 			return fmt.Errorf(`%w: %s.%s from %s to %s: %s; set migrate:"force" to apply it`,
-				ErrLossyChange, table, column.name, current.sqlType, wanted.sqlType, reason)
+				ErrLossyChange, model.name(), column.name, current.sqlType, wanted.sqlType, reason)
 		}
 		if current.defaultSQL != "" {
 			if err := sync.apply(ctx, alter+" DROP DEFAULT"); err != nil {
@@ -555,7 +713,7 @@ func (sync *synchronizer) alterColumn(ctx context.Context, table string, column 
 			}
 			current.defaultSQL = ""
 		}
-		if err := sync.alterType(ctx, table, column, current.sqlType, wanted.sqlType); err != nil {
+		if err := sync.alterType(ctx, model, column, current.sqlType, wanted.sqlType); err != nil {
 			return err
 		}
 	}
@@ -586,6 +744,11 @@ func (sync *synchronizer) alterColumn(ctx context.Context, table string, column 
 		if err := sync.apply(ctx, alter+" ADD GENERATED BY DEFAULT AS IDENTITY"); err != nil {
 			return err
 		}
+		quoted := sync.names.quote(column.name)
+		advance := "SELECT setval(pg_get_serial_sequence(" + quoteLiteral(table) + ", " + quoteLiteral(column.name) + "), max(" + quoted + ")) FROM " + table + " HAVING max(" + quoted + ") IS NOT NULL"
+		if err := sync.apply(ctx, advance); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -597,35 +760,43 @@ func (sync *synchronizer) alterColumn(ctx context.Context, table string, column 
 // assignment cast fall back to an explicit cast only from a string type,
 // whose input functions reject values they cannot parse; other explicit casts
 // can alter values (integer to boolean, inet to cidr), so they need force.
-// Enum targets convert through text, whose input rejects unknown labels.
-func (sync *synchronizer) alterType(ctx context.Context, table string, column columnModel, from, to string) error {
-	alter := "ALTER TABLE " + table + " ALTER COLUMN " + column.name
-	explicit := alter + " TYPE " + column.sqlType + " USING " + column.name + "::" + column.sqlType
-	if column.enum != nil {
-		explicit = alter + " TYPE " + column.sqlType + " USING " + column.name + "::text::" + column.sqlType
+// Enum targets and columns of a recreated enum convert through text, whose
+// input rejects unknown labels.
+func (sync *synchronizer) alterType(ctx context.Context, model tableModel, column columnModel, from, to string) error {
+	quoted := sync.names.quote(column.name)
+	alter := "ALTER TABLE " + model.sqlName(sync.names) + " ALTER COLUMN " + quoted + " TYPE " + column.typeSQL(sync.names)
+	source := parseTypeName(from)
+	_, replacedEnum := sync.replacedTypes[source.base]
+	explicit := alter + " USING " + quoted + "::" + column.typeSQL(sync.names)
+	if column.enum != nil || replacedEnum {
+		through := "::text"
+		if source.dimensions > 0 {
+			through = "::text[]"
+		}
+		explicit = alter + " USING " + quoted + through + "::" + column.typeSQL(sync.names)
+		return sync.apply(ctx, explicit)
 	}
-	if column.force || column.enum != nil {
+	if column.force {
 		return sync.apply(ctx, explicit)
 	}
 
-	assignment := alter + " TYPE " + column.sqlType
 	if _, err := sync.tx.Exec(ctx, "SAVEPOINT pgxext_alter_type"); err != nil {
 		return err
 	}
-	if _, err := sync.tx.Exec(ctx, assignment); err != nil {
+	if _, err := sync.tx.Exec(ctx, alter); err != nil {
 		if pgErr, ok := pgxext.IsPostgresError(err); !ok || pgErr.Code != datatypeMismatch {
-			return fmt.Errorf("migration: %s: %w", assignment, err)
+			return fmt.Errorf("migration: %s: %w", alter, err)
 		}
 		if _, err := sync.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgxext_alter_type"); err != nil {
 			return err
 		}
-		if !stringTypes[parseTypeName(from).base] {
+		if !isString(source.base) {
 			return fmt.Errorf(`%w: %s.%s from %s to %s has no assignment cast, and an explicit cast can alter values; set migrate:"force" to apply it`,
-				ErrLossyChange, table, column.name, from, to)
+				ErrLossyChange, model.name(), column.name, from, to)
 		}
 		return sync.apply(ctx, explicit)
 	}
-	sync.plan.add(assignment)
+	sync.plan.add(alter)
 	_, err := sync.tx.Exec(ctx, "RELEASE SAVEPOINT pgxext_alter_type")
 	return err
 }
@@ -635,9 +806,9 @@ func (sync *synchronizer) alterType(ctx context.Context, table string, column co
 func (sync *synchronizer) probeColumns(ctx context.Context, model tableModel) (map[string]liveColumn, error) {
 	definitions := make([]string, len(model.columns))
 	for index, column := range model.columns {
-		definitions[index] = column.definition()
+		definitions[index] = column.definition(sync.names)
 	}
-	columns, err := probe(sync, ctx, definitions, func() ([]liveColumn, error) {
+	columns, err := probe(ctx, sync, definitions, func() ([]liveColumn, error) {
 		return readColumns(ctx, sync.tx, probeTable)
 	})
 	if err != nil {
@@ -662,11 +833,11 @@ func (sync *synchronizer) constraints(ctx context.Context, models []tableModel) 
 	}
 	changes := make([]change, len(models))
 	for index, model := range models {
-		live, err := readConstraints(ctx, sync.tx, model.name())
+		live, err := readConstraints(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
 		}
-		desired := model.constraints()
+		desired := model.constraints(sync.names)
 		normalized, err := sync.normalizeConstraints(ctx, model, desired, true)
 		if err != nil {
 			return err
@@ -677,7 +848,7 @@ func (sync *synchronizer) constraints(ctx context.Context, models []tableModel) 
 	steps := []struct{ foreign, add bool }{{true, false}, {false, false}, {false, true}, {true, true}}
 	for _, step := range steps {
 		for _, change := range changes {
-			table := "ALTER TABLE " + change.model.name()
+			table := "ALTER TABLE " + change.model.sqlName(sync.names)
 			for _, constraint := range change.desired {
 				if (constraint.kind == "f") != step.foreign {
 					continue
@@ -685,12 +856,13 @@ func (sync *synchronizer) constraints(ctx context.Context, models []tableModel) 
 				index := slices.IndexFunc(change.live, func(live liveConstraint) bool { return live.name == constraint.name })
 				missing := index < 0
 				differs := !missing && change.live[index].definition != change.normalized[constraint.name]
+				name := sync.names.quote(constraint.name)
 				var err error
 				switch {
 				case !step.add && differs:
-					err = sync.apply(ctx, table+" DROP CONSTRAINT "+constraint.name)
+					err = sync.apply(ctx, table+" DROP CONSTRAINT "+name)
 				case step.add && (missing || differs):
-					err = sync.apply(ctx, table+" ADD CONSTRAINT "+constraint.name+" "+constraint.definition)
+					err = sync.apply(ctx, table+" ADD CONSTRAINT "+name+" "+constraint.definition)
 				}
 				if err != nil {
 					return err
@@ -703,42 +875,45 @@ func (sync *synchronizer) constraints(ctx context.Context, models []tableModel) 
 
 // normalizeConstraints returns each declared constraint's definition as
 // pg_get_constraintdef renders it: primary key, unique and check constraints
-// through a probe table, foreign keys by rendering the referenced table as the
-// catalog writes it. Before the tables exist (strict false) a foreign key to a
-// missing table has no definition, so it counts as changed.
+// through a probe table of the model's columns, foreign keys by rendering the
+// referenced table as the catalog writes it. Before the tables exist (strict
+// false) a foreign key to a missing table has no definition, and a probe that
+// fails (a check naming a column the run renames) leaves the local
+// constraints without one, so they count as changed.
 func (sync *synchronizer) normalizeConstraints(ctx context.Context, model tableModel, desired []constraintModel, strict bool) (map[string]string, error) {
 	normalized := map[string]string{}
 	var definitions []string
 	for _, column := range model.columns {
-		definitions = append(definitions, column.name+" "+column.sqlType)
-	}
-	for _, column := range model.columns {
-		if column.references == nil {
-			continue
-		}
-		target, exists, err := relationName(ctx, sync.tx, column.references.table)
-		switch {
-		case err != nil:
-			return nil, err
-		case !exists && strict:
-			return nil, fmt.Errorf("migration: %s.%s references %s, which does not exist", model.name(), column.name, column.references.table)
-		case exists:
-			normalized[constraintName(model.table, column.name, "fkey")] = column.references.definition(column.name, target)
-		}
+		definitions = append(definitions, sync.names.quote(column.name)+" "+column.typeSQL(sync.names))
 	}
 	local := false
 	for _, constraint := range desired {
 		if constraint.kind != "f" {
-			definitions = append(definitions, "CONSTRAINT "+constraint.name+" "+constraint.definition)
+			definitions = append(definitions, "CONSTRAINT "+sync.names.quote(constraint.name)+" "+constraint.definition)
 			local = true
+			continue
+		}
+		target, exists, err := relationName(ctx, sync.tx, sync.names.path(constraint.references.table))
+		switch {
+		case err != nil:
+			return nil, err
+		case !exists && strict:
+			return nil, fmt.Errorf("migration: %s.%s references %s, which does not exist", model.name(), constraint.column, constraint.references.table)
+		case exists:
+			normalized[constraint.name] = constraint.references.definition(sync.names, constraint.column, target)
 		}
 	}
 	if !local {
 		return normalized, nil
 	}
-	probed, err := probe(sync, ctx, definitions, func() ([]liveConstraint, error) {
-		return readConstraints(ctx, sync.tx, probeTable)
-	})
+	read := func() ([]liveConstraint, error) { return readConstraints(ctx, sync.tx, probeTable) }
+	var probed []liveConstraint
+	var err error
+	if strict {
+		probed, err = probe(ctx, sync, definitions, read)
+	} else {
+		probed, err = tolerantProbe(ctx, sync, definitions, read)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -750,7 +925,7 @@ func (sync *synchronizer) normalizeConstraints(ctx context.Context, model tableM
 
 // probe creates the temporary probe table with definitions, reads it and
 // drops it. The probe's statements are not part of the plan.
-func probe[T any](sync *synchronizer, ctx context.Context, definitions []string, read func() (T, error)) (T, error) {
+func probe[T any](ctx context.Context, sync *synchronizer, definitions []string, read func() (T, error)) (T, error) {
 	var zero T
 	if _, err := sync.tx.Exec(ctx, "CREATE TEMP TABLE pgxext_probe ("+strings.Join(definitions, ", ")+")"); err != nil {
 		return zero, fmt.Errorf("migration: probe: %w", err)
@@ -759,6 +934,24 @@ func probe[T any](sync *synchronizer, ctx context.Context, definitions []string,
 	if _, dropErr := sync.tx.Exec(ctx, "DROP TABLE "+probeTable); err == nil {
 		err = dropErr
 	}
+	return result, err
+}
+
+// tolerantProbe runs probe in a savepoint and returns a zero result when the
+// probe table cannot be created.
+func tolerantProbe[T any](ctx context.Context, sync *synchronizer, definitions []string, read func() (T, error)) (T, error) {
+	var zero T
+	if _, err := sync.tx.Exec(ctx, "SAVEPOINT pgxext_probe"); err != nil {
+		return zero, err
+	}
+	result, err := probe(ctx, sync, definitions, read)
+	if err != nil {
+		if _, rollbackErr := sync.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgxext_probe"); rollbackErr != nil {
+			return zero, rollbackErr
+		}
+		return zero, nil
+	}
+	_, err = sync.tx.Exec(ctx, "RELEASE SAVEPOINT pgxext_probe")
 	return result, err
 }
 

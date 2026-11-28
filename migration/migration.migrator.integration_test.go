@@ -529,3 +529,260 @@ func TestUpAddsIdentityToNullableAndDefaultedColumns(t *testing.T) {
 	upTo(t, migrator, sequencedV2{})
 	upTo(t, migrator, sequencedV1{})
 }
+
+type legacy struct {
+	Name string `db:"name"`
+}
+
+func (legacy) Table() string  { return "legacy" }
+func (legacy) Schema() string { return testSchema }
+
+func TestUpQuotesNamesReadFromTheCatalog(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	exec(t, ds, "CREATE SCHEMA "+testSchema)
+	exec(t, ds, `CREATE TABLE `+testSchema+`.legacy (name text NOT NULL, "Name" text, "LegacyCol" integer, CONSTRAINT "CK_Legacy" CHECK (length(name) > 0))`)
+	exec(t, ds, `INSERT INTO `+testSchema+`.legacy VALUES ('kept', 'legacy', 1)`)
+
+	upTo(t, migrator, legacy{})
+	if name := queryValue[string](t, ds, "SELECT name FROM "+testSchema+".legacy"); name != "kept" {
+		t.Fatalf("name = %q, want the declared column kept", name)
+	}
+	columns := queryValue[[]string](t, ds, "SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = '"+testSchema+".legacy'::regclass AND attnum > 0 AND NOT attisdropped")
+	if !slices.Equal(columns, []string{"name"}) {
+		t.Fatalf("columns = %v, want [name]", columns)
+	}
+}
+
+type orderEntity struct {
+	User int64  `db:"user" migrate:"pk"`
+	Time string `db:"time" migrate:"unique"`
+}
+
+func (orderEntity) Table() string  { return "order" }
+func (orderEntity) Schema() string { return testSchema }
+
+type groupEntity struct {
+	Order int64 `db:"order" migrate:"references:order(user)"`
+}
+
+func (groupEntity) Table() string  { return "group" }
+func (groupEntity) Schema() string { return testSchema }
+
+func TestUpQuotesKeywordNames(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, groupEntity{}, orderEntity{})
+	exec(t, ds, `INSERT INTO `+testSchema+`."order" ("user", "time") VALUES (1, 'noon')`)
+	exec(t, ds, `INSERT INTO `+testSchema+`."group" ("order") VALUES (1)`)
+	if _, err := ds.Exec(t.Context(), `INSERT INTO `+testSchema+`."group" ("order") VALUES (2)`); err == nil {
+		t.Fatal("the foreign key between keyword-named tables does not enforce")
+	}
+}
+
+type keyParentV1 struct {
+	ID   int64  `db:"id" migrate:"pk"`
+	UUID string `db:"uuid"`
+}
+
+func (keyParentV1) Table() string  { return "key_parents" }
+func (keyParentV1) Schema() string { return testSchema }
+
+// keyParentV2 moves the primary key to uuid while id stays unique.
+type keyParentV2 struct {
+	ID   int64  `db:"id" migrate:"unique"`
+	UUID string `db:"uuid" migrate:"pk"`
+}
+
+func (keyParentV2) Table() string  { return "key_parents" }
+func (keyParentV2) Schema() string { return testSchema }
+
+type keyChild struct {
+	ParentID int64 `db:"parent_id" migrate:"references:key_parents(id)"`
+}
+
+func (keyChild) Table() string  { return "key_children" }
+func (keyChild) Schema() string { return testSchema }
+
+func TestUpReleasesForeignKeysThatDependOnAReleasedKey(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, keyParentV1{}, keyChild{})
+	exec(t, ds, "INSERT INTO "+testSchema+".key_parents VALUES (1, 'a')")
+	exec(t, ds, "INSERT INTO "+testSchema+".key_children VALUES (1)")
+	upTo(t, migrator, keyParentV2{}, keyChild{})
+	if _, err := ds.Exec(t.Context(), "INSERT INTO "+testSchema+".key_children VALUES (2)"); err == nil {
+		t.Fatal("the re-added foreign key does not enforce")
+	}
+}
+
+type renamedKeyV1 struct {
+	ID int64 `db:"id" migrate:"pk"`
+}
+
+func (renamedKeyV1) Table() string  { return "renamed_keys" }
+func (renamedKeyV1) Schema() string { return testSchema }
+
+type renamedKeyV2 struct {
+	Key int64 `db:"key" migrate:"pk;was:id"`
+}
+
+func (renamedKeyV2) Table() string  { return "renamed_keys" }
+func (renamedKeyV2) Schema() string { return testSchema }
+
+func TestUpKeepsKeysWhenOnlyAColumnIsRenamed(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, renamedKeyV1{})
+	exec(t, ds, "CREATE TABLE "+testSchema+".outside_keys (id bigint REFERENCES "+testSchema+".renamed_keys(id))")
+
+	plan, err := migrator.PlanUp(t.Context(), renamedKeyV2{})
+	if err != nil {
+		t.Fatalf("PlanUp: %v", err)
+	}
+	if want := []string{"ALTER TABLE " + testSchema + ".renamed_keys RENAME COLUMN id TO key"}; !slices.Equal(plan.Statements(), want) {
+		t.Fatalf("plan = %q, want only the rename", plan.Statements())
+	}
+	upTo(t, migrator, renamedKeyV2{})
+}
+
+type outsideParentV1 struct {
+	Code string `db:"code" migrate:"type:varchar(10);unique"`
+}
+
+func (outsideParentV1) Table() string  { return "outside_parents" }
+func (outsideParentV1) Schema() string { return testSchema }
+
+// outsideParentV2 renames and widens the column an outside key references.
+type outsideParentV2 struct {
+	Login string `db:"login" migrate:"type:varchar(20);unique;was:code"`
+}
+
+func (outsideParentV2) Table() string  { return "outside_parents" }
+func (outsideParentV2) Schema() string { return testSchema }
+
+func TestUpRestoresOutsideForeignKeysOnRenamedColumns(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, outsideParentV1{})
+	exec(t, ds, `CREATE TABLE `+testSchema+`.outside_children (code varchar(10) CONSTRAINT "FK_Outside" REFERENCES `+testSchema+`.outside_parents(code))`)
+	exec(t, ds, "INSERT INTO "+testSchema+".outside_parents VALUES ('a')")
+	exec(t, ds, "INSERT INTO "+testSchema+".outside_children VALUES ('a')")
+
+	upTo(t, migrator, outsideParentV2{})
+	definition := queryValue[string](t, ds, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'FK_Outside'`)
+	if want := "FOREIGN KEY (code) REFERENCES " + testSchema + ".outside_parents(login)"; definition != want {
+		t.Fatalf("restored key = %q, want %q", definition, want)
+	}
+}
+
+type counterV1 struct {
+	N int64 `db:"n" migrate:"pk"`
+}
+
+func (counterV1) Table() string  { return "counters" }
+func (counterV1) Schema() string { return testSchema }
+
+type counterV2 struct {
+	N int64 `db:"n" migrate:"pk;identity"`
+}
+
+func (counterV2) Table() string  { return "counters" }
+func (counterV2) Schema() string { return testSchema }
+
+func TestUpAdvancesANewIdentityPastStoredValues(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, counterV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".counters VALUES (1), (2)")
+	upTo(t, migrator, counterV2{})
+	if next := queryValue[int64](t, ds, "INSERT INTO "+testSchema+".counters DEFAULT VALUES RETURNING n"); next != 3 {
+		t.Fatalf("next identity = %d, want 3", next)
+	}
+}
+
+type tierV1 struct {
+	Tier  string   `db:"tier" migrate:"type:tier[A,B,C]"`
+	Tiers []string `db:"tiers" migrate:"type:pgxext_migration_test.tier[]"`
+	Other *string  `db:"other" migrate:"type:pgxext_migration_test.tier"`
+}
+
+func (tierV1) Table() string  { return "tiers" }
+func (tierV1) Schema() string { return testSchema }
+
+// tierV2 removes C, which recreates the type under every column that uses it.
+type tierV2 struct {
+	Tier  string   `db:"tier" migrate:"type:tier[A,B]"`
+	Tiers []string `db:"tiers" migrate:"type:pgxext_migration_test.tier[]"`
+	Other *string  `db:"other" migrate:"type:pgxext_migration_test.tier"`
+}
+
+func (tierV2) Table() string  { return "tiers" }
+func (tierV2) Schema() string { return testSchema }
+
+func TestUpRecreatesAnEnumUnderArrayAndTypedColumns(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, tierV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".tiers VALUES ('A', '{A,B}', 'B')")
+	upTo(t, migrator, tierV2{})
+	if tiers := queryValue[string](t, ds, "SELECT tiers::text FROM "+testSchema+".tiers"); tiers != "{A,B}" {
+		t.Fatalf("tiers = %q, want {A,B}", tiers)
+	}
+}
+
+func TestUpRefusesRecreatingAnEnumUsedOutsideTheRun(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, tierV1{})
+	exec(t, ds, "CREATE TABLE "+testSchema+".outside_tiers (tier "+testSchema+".tier)")
+	if err := migrator.Up(t.Context(), tierV2{}); !errors.Is(err, ErrEnumInUse) {
+		t.Fatalf("Up err = %v, want ErrEnumInUse", err)
+	}
+	labels := queryValue[[]string](t, ds, "SELECT array_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = '"+testSchema+".tier'::regtype")
+	if !slices.Equal(labels, []string{"A", "B", "C"}) {
+		t.Fatalf("labels = %v, want them unchanged", labels)
+	}
+}
+
+type noteV1 struct {
+	Level string `db:"level"`
+}
+
+func (noteV1) Table() string  { return "notes" }
+func (noteV1) Schema() string { return testSchema }
+
+// noteV2 converts text holding a label that the same run adds.
+type noteV2 struct {
+	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP]"`
+}
+
+func (noteV2) Table() string  { return "notes" }
+func (noteV2) Schema() string { return testSchema }
+
+type levelV3 struct {
+	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP]"`
+}
+
+func (levelV3) Table() string  { return "levels" }
+func (levelV3) Schema() string { return testSchema }
+
+func TestUpRecreatesAnEnumWhenConvertedDataUsesANewLabel(t *testing.T) {
+	ds := integrationDS(t)
+	isolate(t, ds, testSchema)
+	migrator := NewMigrator(ds)
+	upTo(t, migrator, levelV1{}, noteV1{})
+	exec(t, ds, "INSERT INTO "+testSchema+".notes VALUES ('TOP')")
+	upTo(t, migrator, levelV3{}, noteV2{})
+	if level := queryValue[string](t, ds, "SELECT level::text FROM "+testSchema+".notes"); level != "TOP" {
+		t.Fatalf("level = %q, want TOP", level)
+	}
+}

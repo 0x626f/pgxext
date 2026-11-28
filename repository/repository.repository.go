@@ -204,31 +204,31 @@ func collectProperties(t reflect.Type, props []Property) []Property {
 
 // inspectFields returns the field index path of every mapped column, by the
 // rules of collectProperties.
-func inspectFields(t reflect.Type) map[Property][]int {
+func inspectFields(entityType reflect.Type) map[Property][]int {
 	fields := map[Property][]int{}
-	collectFields(t, nil, fields)
+	collectFields(entityType, nil, fields)
 	return fields
 }
 
-func collectFields(t reflect.Type, parent []int, fields map[Property][]int) {
-	for sf := range t.Fields() {
-		if sf.PkgPath != "" && !sf.Anonymous {
+func collectFields(entityType reflect.Type, parent []int, fields map[Property][]int) {
+	for field := range entityType.Fields() {
+		if field.PkgPath != "" && !field.Anonymous {
 			continue
 		}
-		index := append(slices.Clone(parent), sf.Index...)
-		if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
-			collectFields(sf.Type, index, fields)
+		index := append(slices.Clone(parent), field.Index...)
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			collectFields(field.Type, index, fields)
 			continue
 		}
-		column, tagPresent := sf.Tag.Lookup("db")
-		if tagPresent {
+		column, tagged := field.Tag.Lookup("db")
+		if tagged {
 			column, _, _ = strings.Cut(column, ",")
 		}
 		if column == "-" {
 			continue
 		}
-		if !tagPresent || column == "" {
-			column = sf.Name
+		if !tagged || column == "" {
+			column = field.Name
 		}
 		fields[column] = index
 	}
