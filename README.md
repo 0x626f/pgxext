@@ -283,3 +283,51 @@ if pgErr, ok := pgxext.IsPostgresError(err); ok {
     fmt.Println(pgErr.Code, pgErr.ConstraintName)
 }
 ```
+
+## Package Layout
+
+```text
+github.com/0x626f/pgxext
+├── functional/
+│   ├── functional.function.go  # Function, NewFunction
+│   ├── functional.identifier.go  # identifier quoting and SQL fragment validation
+│   ├── functional.materialized.view.go  # MaterializedView, NewMaterializedView
+│   ├── functional.types.go  # Volatility, CheckOption
+│   └── functional.view.go  # View, NewView
+├── migration/
+│   └── migration.migrator.go  # Migration, MigrationSet, Migrator, NewMigrator
+├── notification/
+│   ├── notification.consumer.go  # Handler, Consumer, NewConsumer
+│   ├── notification.identifier.go  # identifier quoting and literals
+│   ├── notification.trigger.go  # Notification, NewNotification
+│   └── notification.types.go  # Operation, PayloadProperty, Payload, Event
+├── repository/
+│   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery
+│   ├── repository.repository.go  # Property, Repository, NewRepository
+│   └── repository.types.go  # Operator, JoinType, SortOption, WhereClause, …
+├── timescaledb/
+│   ├── timescaledb.bucket.go  # time_bucket rendering
+│   ├── timescaledb.columnstore.go  # ColumnStoreOrder, ColumnstoreAscending, ColumnstoreDescending, ColumnstoreSettings, …
+│   ├── timescaledb.columnstore.policy.go  # ColumnstorePolicy, ColumnstorePolicyMetadata, NewColumnstorePolicy, ColumnstorePoliciesEqual, …
+│   ├── timescaledb.continuous.aggregate.go  # ContinuousAggregate, NewContinuousAggregate, SetRealTime
+│   ├── timescaledb.extension.go  # Capabilities, CreateExtensionSQL, CreateExtension, ExtensionInstalled, …
+│   ├── timescaledb.frame.go  # FrameQuery, NewFrameQuery
+│   ├── timescaledb.hypertable.go  # Hypertable, NewHypertable, HypertableTable, NewHypertableTable, …
+│   ├── timescaledb.interval.go  # Interval, FixedInterval, CalendarMonths, OpenEndedInterval
+│   ├── timescaledb.lifecycle.go  # LifecycleConfig, DiagnosticSeverity, LifecycleDiagnosticCode, LifecycleDiagnostic, …
+│   ├── timescaledb.measure.go  # Measure, Count, Sum, Avg, …
+│   ├── timescaledb.metadata.go  # HypertableMetadata, DimensionMetadata, ChunkMetadata, ContinuousAggregateMetadata, …
+│   ├── timescaledb.predicate.go  # Predicate, Equal, NotEqual, LessThan, …
+│   ├── timescaledb.refresh.go  # RefreshPolicy, RefreshPolicyMetadata, PlanRefreshPolicy, RefreshPoliciesEqual, …
+│   ├── timescaledb.retention.go  # RetentionPolicy, RetentionPolicyMetadata, NewRetentionPolicy, RetentionPoliciesEqual, …
+│   ├── timescaledb.transaction.go  # transaction helper
+│   └── timescaledb.types.go  # Relation, Column, Alias, TrustedExpression, …
+├── pgxext.config.go  # Config, NewConfig
+├── pgxext.datasource.go  # DataSource, NewDataSource
+├── pgxext.errors.go  # IsPostgresError
+└── pgxext.rows.go  # CollectOneRow, CollectRows
+```
+
+Tests mirror their production filenames (`<file>_test.go`). Shared fakes live in
+`*.fixtures_test.go`; suites that need live infrastructure use `*.integration_test.go`
+and skip without their environment variables. Agents follow [AGENTS.md](AGENTS.md).
