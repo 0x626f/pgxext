@@ -23,19 +23,20 @@ type Statement interface {
 // column must map to a field of R. The statement runs on tx when one is
 // given, otherwise on the repository's DataSource.
 func Collect[R any](ctx context.Context, statement Statement, tx ...pgx.Tx) ([]*R, error) {
-	sql, args, err := statement.Build()
+	results := []*R{}
+	err := withStatements(ctx, statement, tx, func(session session, built builtStatement) error {
+		rows, err := session.query(ctx, built.sql, built.args...)
+		if err != nil {
+			return err
+		}
+		collected, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[R])
+		results = append(results, collected...)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	session, err := newSession(statement.dataSource(), tx)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := session.query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[R])
+	return results, nil
 }
 
 // CollectOne runs statement like Collect and returns its only row. It returns
@@ -63,19 +64,20 @@ func only[T any](results []*T) (*T, error) {
 // collectReturning runs a statement with a RETURNING clause and scans its
 // rows into T, leniently when only some properties are returned.
 func collectReturning[T any](ctx context.Context, statement Statement, returning returningClause, tx []pgx.Tx) ([]*T, error) {
-	sql, args, err := statement.Build()
+	results := []*T{}
+	err := withStatements(ctx, statement, tx, func(session session, built builtStatement) error {
+		rows, err := session.query(ctx, built.sql, built.args...)
+		if err != nil {
+			return err
+		}
+		collected, err := collectEntities[T](rows, returning.partial())
+		results = append(results, collected...)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	session, err := newSession(statement.dataSource(), tx)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := session.query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	return collectEntities[T](rows, returning.partial())
+	return results, nil
 }
 
 // collectEntities scans every row into T by column name. A lenient scan

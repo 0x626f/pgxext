@@ -257,8 +257,7 @@ CREATE TABLE `+integrationSchema+`.observations (
 	if err == nil {
 		t.Fatal("expected PostgreSQL error from missing aggregate")
 	}
-	var postgresError *pgconn.PgError
-	if !errors.As(err, &postgresError) {
+	if _, ok := errors.AsType[*pgconn.PgError](err); !ok {
 		t.Fatalf("PostgreSQL error was not preserved: %v", err)
 	}
 	canceledContext, cancelQuery := context.WithCancel(ctx)

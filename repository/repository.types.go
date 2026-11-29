@@ -4,6 +4,7 @@ package repository
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -124,18 +125,26 @@ func (jt JoinType) String() string {
 
 // ── SortOption ────────────────────────────────────────────────────────────────
 
-// SortOption is ASC or DESC.
+// SortOption orders a key, optionally placing nulls explicitly.
 type SortOption uint8
 
 const (
 	DESC SortOption = iota
 	ASC
+	ASCNullsFirst
+	ASCNullsLast
+	DESCNullsFirst
+	DESCNullsLast
 )
 
 // sortOptionStrings maps sort options to SQL.
 var sortOptionStrings = [...]string{
-	DESC: "DESC",
-	ASC:  "ASC",
+	DESC:           "DESC",
+	ASC:            "ASC",
+	ASCNullsFirst:  "ASC NULLS FIRST",
+	ASCNullsLast:   "ASC NULLS LAST",
+	DESCNullsFirst: "DESC NULLS FIRST",
+	DESCNullsLast:  "DESC NULLS LAST",
 }
 
 func (option SortOption) String() string {
@@ -185,8 +194,9 @@ type CTEClause struct {
 
 // orderClause is one ORDER BY key.
 type orderClause struct {
-	property Property
-	sort     SortOption
+	property   Property
+	expression *Expression
+	sort       SortOption
 }
 
 // columnExpression is an expression selected under an alias.
@@ -230,8 +240,9 @@ func (lock lockClause) write(sb *strings.Builder) {
 // returningClause is a RETURNING clause: the listed properties, or every
 // mapped property when none are listed.
 type returningClause struct {
-	enabled    bool
-	properties []Property
+	enabled     bool
+	properties  []Property
+	expressions []columnExpression
 }
 
 func (returning *returningClause) add(properties []Property) {
@@ -248,17 +259,23 @@ func (returning *returningClause) require() {
 // partial reports whether only some properties are returned, so rows are
 // scanned leniently.
 func (returning returningClause) partial() bool {
-	return len(returning.properties) > 0
+	return len(returning.properties) > 0 || len(returning.expressions) > 0
 }
 
 // write renders the clause, qualifying properties with table when the
 // statement reads other tables.
-func (returning returningClause) write(sb *strings.Builder, table string, mapped []Property, qualify bool) {
+func (returning returningClause) write(
+	sb *strings.Builder,
+	table string,
+	mapped []Property,
+	qualify bool,
+	args *[]any,
+) error {
 	if !returning.enabled {
-		return
+		return nil
 	}
 	properties := returning.properties
-	if len(properties) == 0 {
+	if len(properties) == 0 && len(returning.expressions) == 0 {
 		properties = mapped
 	}
 	columns := make([]string, len(properties))
@@ -268,7 +285,18 @@ func (returning returningClause) write(sb *strings.Builder, table string, mapped
 		}
 		columns[index] = property
 	}
+	for _, column := range returning.expressions {
+		if !isIdentifier(column.alias) {
+			return fmt.Errorf("repository: invalid returning alias %q", column.alias)
+		}
+		sql, err := column.expression.render(args)
+		if err != nil {
+			return err
+		}
+		columns = append(columns, sql+" AS "+column.alias)
+	}
 	sb.WriteString(" RETURNING " + strings.Join(columns, ", "))
+	return nil
 }
 
 // fromClause is a table of UPDATE … FROM.
@@ -292,6 +320,14 @@ func (from fromClause) String() string {
 		return from.table
 	}
 	return from.table + " AS " + from.alias
+}
+
+func (returning returningClause) referencedProperties() []Property {
+	properties := slices.Clone(returning.properties)
+	for _, column := range returning.expressions {
+		properties = append(properties, column.expression.properties...)
+	}
+	return properties
 }
 
 // IndexMethod is a PostgreSQL index access method. Its zero value uses btree.

@@ -72,6 +72,7 @@ func (query *InsertQuery[T]) hooked() (*InsertQuery[T], error) {
 	hooked.entities = slices.Clip(query.entities)
 	hooked.omitted = slices.Clip(query.omitted)
 	hooked.returning.properties = slices.Clip(query.returning.properties)
+	hooked.returning.expressions = slices.Clip(query.returning.expressions)
 	if query.conflict != nil {
 		conflict := *query.conflict
 		conflict.target = slices.Clip(conflict.target)
@@ -94,6 +95,7 @@ func (query *UpdateQuery[T]) hooked() (*UpdateQuery[T], error) {
 	hooked.from = slices.Clip(query.from)
 	hooked.wheres = slices.Clip(query.wheres)
 	hooked.returning.properties = slices.Clip(query.returning.properties)
+	hooked.returning.expressions = slices.Clip(query.returning.expressions)
 	if err := query.repo.onUpdate(&hooked); err != nil {
 		return nil, fmt.Errorf("%s repository: OnUpdate: %w", query.repo.table, err)
 	}
@@ -109,6 +111,7 @@ func (query *DeleteQuery[T]) hooked() (*DeleteQuery[T], error) {
 	hooked.ctes = slices.Clip(query.ctes)
 	hooked.wheres = slices.Clip(query.wheres)
 	hooked.returning.properties = slices.Clip(query.returning.properties)
+	hooked.returning.expressions = slices.Clip(query.returning.expressions)
 	if err := query.repo.onDelete(&hooked); err != nil {
 		return nil, fmt.Errorf("%s repository: OnDelete: %w", query.repo.table, err)
 	}

@@ -2,7 +2,9 @@ package repository
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -143,5 +145,45 @@ func TestStatementsValidateExcludedProperties(t *testing.T) {
 	repo := NewRepository[testItem](nil)
 	if _, _, err := repo.Update().Set("name", Excluded("missing")).Build(); err == nil {
 		t.Fatal("Build accepted an unknown excluded property")
+	}
+}
+
+func TestSelectExpressionProjectionAndOrderingKeepArgumentOrder(t *testing.T) {
+	repository := NewRepository[testItem](nil)
+	query := repository.Select().Expressions().ColumnExpression("total", Raw("count(*) + ?", 1)).
+		Where("category", Equals, "active").OrderByExpression(Raw("max(score) + ?", 2), ASCNullsLast)
+	sql, args, err := query.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT count(*) + $1 AS total FROM test_repo_items WHERE category = $2 ORDER BY max(score) + $3 ASC NULLS LAST"
+	if sql != want || !slices.Equal(args, []any{1, "active", 2}) {
+		t.Fatalf("Build = %s, %v; want %s", sql, args, want)
+	}
+	if _, _, err := repository.Select().Expressions().Build(); err == nil {
+		t.Fatal("empty expression projection succeeded")
+	}
+}
+
+func TestReturningExpressionsBindAfterAssignmentsAndPredicates(t *testing.T) {
+	repository := NewRepository[testItem](nil)
+	for _, query := range []Statement{
+		repository.Insert().Set("name", "insert").ReturningExpression("value", Raw("name || ?", "!")),
+		repository.Update().Set("name", "update").Where("id", Equals, 1).ReturningExpression("value", Raw("name || ?", "!")),
+		repository.Delete().Where("id", Equals, 1).ReturningExpression("value", Raw("name || ?", "!")),
+	} {
+		sql, args, err := query.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args[len(args)-1] != "!" || !strings.HasSuffix(sql, fmt.Sprintf(" RETURNING name || $%d AS value", len(args))) {
+			t.Fatalf("returning bind order = %s, %v", sql, args)
+		}
+	}
+	if _, _, err := repository.Update().Set("name", "x").ReturningExpression("invalid alias", Raw("name")).Build(); err == nil {
+		t.Fatal("invalid returning alias succeeded")
+	}
+	if _, _, err := repository.Select().OrderByExpression(Excluded("missing"), ASC).Build(); err == nil {
+		t.Fatal("invalid expression column succeeded")
 	}
 }

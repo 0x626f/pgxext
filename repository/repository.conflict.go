@@ -3,6 +3,7 @@ package repository
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -60,6 +61,7 @@ func (update *ConflictUpdate) WhereGroup(build func(*Conditions)) *ConflictUpdat
 // none) and the DO NOTHING or DO UPDATE action.
 type conflictClause struct {
 	target     []Property
+	predicate  *Expression
 	constraint string
 	nothing    bool
 	update     *ConflictUpdate
@@ -67,7 +69,10 @@ type conflictClause struct {
 
 // properties returns the properties the clause references.
 func (conflict *conflictClause) properties() []Property {
-	properties := conflict.target
+	properties := slices.Clone(conflict.target)
+	if conflict.predicate != nil {
+		properties = append(properties, conflict.predicate.properties...)
+	}
 	if conflict.update != nil {
 		for _, set := range conflict.update.sets {
 			properties = append(properties, set.property)
@@ -95,6 +100,16 @@ func (conflict *conflictClause) write(sb *strings.Builder, args *[]any) error {
 		sb.WriteString(" ON CONSTRAINT " + conflict.constraint)
 	case len(conflict.target) > 0:
 		sb.WriteString(" (" + strings.Join(conflict.target, ", ") + ")")
+	}
+	if conflict.predicate != nil {
+		if len(conflict.target) == 0 || conflict.constraint != "" {
+			return errors.New("repository: conflict predicate needs columns")
+		}
+		predicate, err := conflict.predicate.render(args)
+		if err != nil {
+			return err
+		}
+		sb.WriteString(" WHERE " + predicate)
 	}
 	if conflict.nothing {
 		sb.WriteString(" DO NOTHING")

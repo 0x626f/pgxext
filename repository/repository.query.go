@@ -20,17 +20,18 @@ import (
 
 // SelectQuery builds SELECT queries.
 type SelectQuery[T IEntity] struct {
-	repo        *Repository[T]
-	ctes        []CTEClause
-	columns     []Property
-	omitted     []Property
-	expressions []columnExpression
-	joins       []JoinClause
-	wheres      []WhereClause
-	orders      []orderClause
-	limit       uint
-	offset      uint
-	lock        lockClause
+	repo            *Repository[T]
+	ctes            []CTEClause
+	columns         []Property
+	omitted         []Property
+	expressions     []columnExpression
+	onlyExpressions bool
+	joins           []JoinClause
+	wheres          []WhereClause
+	orders          []orderClause
+	limit           uint
+	offset          uint
+	lock            lockClause
 }
 
 // With adds a CTE. Arguments bind to "?" placeholders in sql as in Raw; a CTE
@@ -223,6 +224,9 @@ func (query *SelectQuery[T]) buildFrom(sb *strings.Builder, args *[]any) error {
 // followed by the column expressions.
 func (query *SelectQuery[T]) selectedColumns(args *[]any) ([]string, error) {
 	properties := query.columns
+	if query.onlyExpressions {
+		properties = []Property{}
+	}
 	if properties == nil {
 		properties = query.repo.properties
 	}
@@ -254,7 +258,7 @@ func (query *SelectQuery[T]) selectedColumns(args *[]any) ([]string, error) {
 // projected reports whether the query selects other than every mapped
 // property, so rows are scanned leniently.
 func (query *SelectQuery[T]) projected() bool {
-	return query.columns != nil || len(query.omitted) > 0 || len(query.expressions) > 0
+	return query.onlyExpressions || query.columns != nil || len(query.omitted) > 0 || len(query.expressions) > 0
 }
 
 // buildSelectSQL builds SELECT SQL.
@@ -285,7 +289,15 @@ func (query *SelectQuery[T]) buildSelectSQL(limit uint) (string, []any, error) {
 	if len(query.orders) > 0 {
 		keys := make([]string, len(query.orders))
 		for index, order := range query.orders {
-			keys[index] = order.property + " " + order.sort.String()
+			key := order.property
+			if order.expression != nil {
+				rendered, err := order.expression.render(&args)
+				if err != nil {
+					return "", nil, err
+				}
+				key = rendered
+			}
+			keys[index] = key + " " + order.sort.String()
 		}
 		fmt.Fprintf(&sb, " ORDER BY %s", strings.Join(keys, ", "))
 	}
@@ -303,7 +315,11 @@ func (query *SelectQuery[T]) buildSelectSQL(limit uint) (string, []any, error) {
 func (query *SelectQuery[T]) validate() error {
 	properties := slices.Concat(query.columns, query.omitted)
 	for _, order := range query.orders {
-		properties = append(properties, order.property)
+		if order.expression != nil {
+			properties = append(properties, order.expression.properties...)
+		} else {
+			properties = append(properties, order.property)
+		}
 	}
 	for _, column := range query.expressions {
 		if !isIdentifier(column.alias) {
@@ -473,6 +489,7 @@ type InsertQuery[T IEntity] struct {
 	updateOnConflict []Property
 	conflict         *conflictClause
 	returning        returningClause
+	upsert           bool
 }
 
 // Set adds a column value. The value may be an Expression.
@@ -574,7 +591,7 @@ func (query *InsertQuery[T]) insertColumns() []Property {
 }
 
 func (query *InsertQuery[T]) validate() error {
-	properties := slices.Concat(query.omitted, query.conflictCols, query.updateOnConflict, query.returning.properties)
+	properties := slices.Concat(query.omitted, query.conflictCols, query.updateOnConflict, query.returning.referencedProperties())
 	for _, set := range query.sets {
 		properties = append(properties, set.property)
 		properties = append(properties, expressionProperties(set.value)...)
@@ -650,12 +667,14 @@ func (query *InsertQuery[T]) build() (string, []any, error) {
 			strings.Join(setClauses, ", "),
 		)
 	}
-	if query.conflict != nil {
-		if err := query.conflict.write(&sb, &args); err != nil {
+	if conflict := query.resolvedConflict(); conflict != nil {
+		if err := conflict.write(&sb, &args); err != nil {
 			return "", nil, err
 		}
 	}
-	query.returning.write(&sb, query.repo.table, query.repo.properties, false)
+	if err := query.returning.write(&sb, query.repo.table, query.repo.properties, false, &args); err != nil {
+		return "", nil, err
+	}
 
 	return sb.String(), args, nil
 }
@@ -829,7 +848,7 @@ func (query *UpdateQuery[T]) build() (string, []any, error) {
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
 		return "", nil, err
 	}
-	if err := query.repo.validateProperties(query.returning.properties); err != nil {
+	if err := query.repo.validateProperties(query.returning.referencedProperties()); err != nil {
 		return "", nil, err
 	}
 	for _, from := range query.from {
@@ -866,7 +885,9 @@ func (query *UpdateQuery[T]) build() (string, []any, error) {
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
-	query.returning.write(&sb, query.repo.table, query.repo.properties, len(query.from) > 0)
+	if err := query.returning.write(&sb, query.repo.table, query.repo.properties, len(query.from) > 0, &args); err != nil {
+		return "", nil, err
+	}
 
 	return sb.String(), args, nil
 }
@@ -980,7 +1001,7 @@ func (query *DeleteQuery[T]) build() (string, []any, error) {
 	if err := query.repo.validateProperties(whereProperties(query.wheres)); err != nil {
 		return "", nil, err
 	}
-	if err := query.repo.validateProperties(query.returning.properties); err != nil {
+	if err := query.repo.validateProperties(query.returning.referencedProperties()); err != nil {
 		return "", nil, err
 	}
 	if err := writeCTESQL(&sb, query.ctes, &args); err != nil {
@@ -993,7 +1014,9 @@ func (query *DeleteQuery[T]) build() (string, []any, error) {
 	} else if clause != "" {
 		fmt.Fprintf(&sb, " %s", clause)
 	}
-	query.returning.write(&sb, query.repo.table, query.repo.properties, false)
+	if err := query.returning.write(&sb, query.repo.table, query.repo.properties, false, &args); err != nil {
+		return "", nil, err
+	}
 
 	return sb.String(), args, nil
 }
@@ -1029,19 +1052,18 @@ func (query *DeleteQuery[T]) One(ctx context.Context, tx ...pgx.Tx) (*T, error) 
 
 // execute runs a statement that returns no rows and reports the rows affected.
 func execute(ctx context.Context, statement Statement, tx []pgx.Tx) (int64, error) {
-	sql, args, err := statement.Build()
+	var affected int64
+	err := withStatements(ctx, statement, tx, func(session session, built builtStatement) error {
+		tag, err := session.exec(ctx, built.sql, built.args...)
+		if err == nil {
+			affected += tag.RowsAffected()
+		}
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	session, err := newSession(statement.dataSource(), tx)
-	if err != nil {
-		return 0, err
-	}
-	tag, err := session.exec(ctx, sql, args...)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return affected, nil
 }
 
 // writeCTESQL writes the WITH clause followed by a space, when there are CTEs.
@@ -1082,4 +1104,45 @@ func buildCTESQL(ctes []CTEClause, args *[]any) (string, error) {
 		keyword = "WITH RECURSIVE "
 	}
 	return keyword + strings.Join(parts, ", "), nil
+}
+
+// Expressions selects only ColumnExpression entries, for aggregates collected
+// into a separate result type. Columns and Omit do not affect this projection.
+func (query *SelectQuery[T]) Expressions() *SelectQuery[T] {
+	query.onlyExpressions = true
+	return query
+}
+
+// OrderByExpression appends a trusted expression as an ordering key.
+func (query *SelectQuery[T]) OrderByExpression(expression Expression, sort SortOption) *SelectQuery[T] {
+	query.orders = append(query.orders, orderClause{expression: &expression, sort: sort})
+	return query
+}
+
+// Where sets the predicate of the ON CONFLICT index inference target.
+func (query *InsertQuery[T]) Where(predicate Expression) *InsertQuery[T] {
+	query.conflictClause().predicate = &predicate
+	return query
+}
+
+// ReturningExpression returns an expression under alias. With no Returning
+// columns, only the expressions are returned. Read them with Collect/CollectOne.
+func (query *InsertQuery[T]) ReturningExpression(alias string, expression Expression) *InsertQuery[T] {
+	query.returning.enabled = true
+	query.returning.expressions = append(query.returning.expressions, columnExpression{alias: alias, expression: expression})
+	return query
+}
+
+// ReturningExpression returns an expression under alias, readable with Collect.
+func (query *UpdateQuery[T]) ReturningExpression(alias string, expression Expression) *UpdateQuery[T] {
+	query.returning.enabled = true
+	query.returning.expressions = append(query.returning.expressions, columnExpression{alias: alias, expression: expression})
+	return query
+}
+
+// ReturningExpression returns an expression under alias, readable with Collect.
+func (query *DeleteQuery[T]) ReturningExpression(alias string, expression Expression) *DeleteQuery[T] {
+	query.returning.enabled = true
+	query.returning.expressions = append(query.returning.expressions, columnExpression{alias: alias, expression: expression})
+	return query
 }
