@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/0x626f/pgxext"
+	"github.com/0x626f/pgxext/repository"
 )
 
 // integrationDS returns a connected DataSource. Missing configuration skips a
@@ -42,3 +43,15 @@ func isolate(t *testing.T, ds *pgxext.DataSource, schema string) {
 	drop()
 	t.Cleanup(drop)
 }
+
+type indexedEntity struct {
+	repository.NoIndexes
+	ID      int64   `db:"id" migrate:"pk"`
+	Name    *string `db:"name"`
+	Payload []byte  `db:"payload" migrate:"type:jsonb"`
+	indexes []TableIndex
+}
+
+func (indexedEntity) Table() string                           { return "indexed" }
+func (indexedEntity) Schema() string                          { return testSchema }
+func (entity indexedEntity) Indexes() []repository.TableIndex { return entity.indexes }

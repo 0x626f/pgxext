@@ -9,7 +9,11 @@
 // matches its entity, and Migrator.Down drops them.
 package migration
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/0x626f/pgxext/repository"
+)
 
 // TagName is the struct tag that carries column properties:
 //
@@ -33,6 +37,10 @@ import "errors"
 const TagName = "migrate"
 
 var (
+	// ErrUndeclaredType identifies a column type absent from declarations and PostgreSQL.
+	ErrUndeclaredType = errors.New("migration: undeclared type")
+	// ErrPartitionChange identifies an incompatible existing partition strategy.
+	ErrPartitionChange = errors.New("migration: partitioning change")
 	// ErrInvalidEntity is returned for an entity whose address or columns
 	// cannot be mapped to a table.
 	ErrInvalidEntity = errors.New("migration: invalid entity")
@@ -41,9 +49,8 @@ var (
 	// ErrUnsupportedType is returned for a field whose Go type has no
 	// inferred SQL type and no type option.
 	ErrUnsupportedType = errors.New("migration: unsupported column type")
-	// ErrEnumConflict is returned when entities declare one enum type with
-	// different labels, or the enum's name belongs to a type that is not an
-	// enum.
+	// ErrEnumConflict is returned when a declared enum name belongs to a
+	// PostgreSQL type that is not an enum.
 	ErrEnumConflict = errors.New("migration: conflicting enum type")
 	// ErrLossyChange is returned by Up and PlanUp for a type change that can
 	// truncate or round stored values, on a column without the force option.
@@ -53,4 +60,54 @@ var (
 	ErrEnumInUse = errors.New("migration: enum type used outside the run")
 	// ErrNilDataSource is returned by a Migrator created without a DataSource.
 	ErrNilDataSource = errors.New("migration: nil data source")
+)
+
+// IType declares a PostgreSQL enum. Name is schema.name (or an unqualified
+// name resolved through search_path). Values are merged in first-seen order.
+type IType interface {
+	Name() string
+	Values() []string
+}
+
+// PartitionMethod is PostgreSQL's partition strategy.
+type PartitionMethod string
+
+const (
+	Hash  = "hash"
+	Range = "range"
+	List  = "list"
+)
+
+// Partitioning declares a parent's keys and, for Hash, its partition count.
+// Range and List parents are supported; their bounds are application managed.
+type Partitioning struct {
+	Method     PartitionMethod
+	Keys       []string
+	Partitions int
+}
+
+// IEntityPartitioning optionally declares a partitioned parent table.
+type IEntityPartitioning interface {
+	Partitioning() Partitioning
+}
+
+// TableIndex, IndexKey, IndexMethod and NullsOrder are repository declarations
+// shared by the migration builders and IEntity.
+type (
+	TableIndex  = repository.TableIndex
+	IndexKey    = repository.IndexKey
+	IndexMethod = repository.IndexMethod
+	NullsOrder  = repository.NullsOrder
+)
+
+const (
+	BTree  = repository.BTree
+	GIN    = repository.GIN
+	GiST   = repository.GiST
+	BRIN   = repository.BRIN
+	SPGiST = repository.SPGiST
+	// HashIndex avoids colliding with the Hash partition method.
+	HashIndex  = repository.Hash
+	NullsFirst = repository.NullsFirst
+	NullsLast  = repository.NullsLast
 )

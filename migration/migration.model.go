@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"slices"
@@ -14,9 +15,11 @@ const maxIdentifier = 63
 
 // tableModel is the table an entity describes.
 type tableModel struct {
-	schema  string
-	table   string
-	columns []columnModel
+	schema    string
+	table     string
+	columns   []columnModel
+	indexes   []repository.TableIndex
+	partition Partitioning
 	// declared are the table constraints of IEntityConstraints, under the
 	// declared column names and without definitions.
 	declared []constraintModel
@@ -77,6 +80,20 @@ func newTableModel(entity repository.IEntity) (tableModel, error) {
 	if entity == nil {
 		return tableModel{}, fmt.Errorf("%w: nil entity", ErrInvalidEntity)
 	}
+	var placedSchema *string
+	for {
+		placed, ok := entity.(placedEntity)
+		if !ok {
+			break
+		}
+		if placedSchema == nil {
+			placedSchema = new(placed.schema)
+		}
+		entity = placed.IEntity
+		if entity == nil {
+			return tableModel{}, fmt.Errorf("%w: nil placed entity", ErrInvalidEntity)
+		}
+	}
 	entityType := reflect.TypeOf(entity)
 	value := reflect.ValueOf(entity)
 	if entityType.Kind() == reflect.Pointer {
@@ -89,7 +106,11 @@ func newTableModel(entity repository.IEntity) (tableModel, error) {
 		return tableModel{}, fmt.Errorf("%w: %s is not a struct", ErrInvalidEntity, entityType)
 	}
 
-	model := tableModel{schema: entity.Schema(), table: entity.Table()}
+	schema := entity.Schema()
+	if placedSchema != nil {
+		schema = *placedSchema
+	}
+	model := tableModel{schema: schema, table: entity.Table(), indexes: entity.Indexes()}
 	if err := repository.ValidateAddress(model.schema, model.table); err != nil {
 		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, entityType, err)
 	}
@@ -97,6 +118,9 @@ func newTableModel(entity repository.IEntity) (tableModel, error) {
 	// so only lowercase names compare equal to the catalog.
 	if !identifierPattern.MatchString(model.table) || model.schema != "" && !identifierPattern.MatchString(model.schema) {
 		return tableModel{}, fmt.Errorf("%w: %s: schema %q and table %q must be lowercase identifiers", ErrInvalidEntity, entityType, model.schema, model.table)
+	}
+	if partitioned, ok := entity.(IEntityPartitioning); ok {
+		model.partition = partitioned.Partitioning()
 	}
 	if err := model.collectColumns(entityType); err != nil {
 		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
@@ -110,6 +134,12 @@ func newTableModel(entity repository.IEntity) (tableModel, error) {
 	}
 	if err := model.requireDistinctConstraints(); err != nil {
 		return tableModel{}, fmt.Errorf("%w: %s: %w", ErrInvalidEntity, model.name(), err)
+	}
+	if err := model.validatePartitioning(); err != nil {
+		return tableModel{}, err
+	}
+	if err := model.validateIndexes(); err != nil {
+		return tableModel{}, err
 	}
 	return model, nil
 }
@@ -204,7 +234,9 @@ func (model *tableModel) newColumn(name string, field reflect.StructField) (colu
 	switch {
 	case tag.enum != nil:
 		enum := *tag.enum
-		enum.schema = model.schema
+		if enum.schema == "" {
+			enum.schema = model.schema
+		}
 		column.enum = &enum
 	case column.sqlType == "":
 		if inferErr != nil {
@@ -298,7 +330,7 @@ func constraintName(table, column, suffix string) string {
 	if column != "" {
 		name = table + "_" + column + "_" + suffix
 	}
-	return name[:min(len(name), maxIdentifier)]
+	return derivedName(name)
 }
 
 // definition renders the FOREIGN KEY of columns with the referenced table
@@ -360,4 +392,13 @@ func (enum enumModel) labelsSQL() string {
 // quoteLiteral renders value as a SQL string literal.
 func quoteLiteral(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// derivedName preserves short names and avoids collisions after truncation.
+func derivedName(name string) string {
+	if len(name) <= maxIdentifier {
+		return name
+	}
+	digest := sha256.Sum256([]byte(name))
+	return fmt.Sprintf("%s_%x", name[:maxIdentifier-13], digest[:6])
 }

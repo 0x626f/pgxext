@@ -12,6 +12,7 @@ import (
 
 // scopedItem filters every statement by tenant and records the hooks called.
 type scopedItem struct {
+	NoIndexes
 	ID     int    `db:"id"`
 	Tenant string `db:"tenant"`
 	Name   string `db:"name"`
@@ -46,6 +47,7 @@ var errRejected = errors.New("rejected")
 
 // rejectingItem fails every hook.
 type rejectingItem struct {
+	NoIndexes
 	ID int `db:"id"`
 }
 
@@ -298,6 +300,7 @@ func TestHooksDoNotShareTheCallersSpareCapacity(t *testing.T) {
 
 // conflictingItem skips conflicts on name on every insert.
 type conflictingItem struct {
+	NoIndexes
 	ID   int    `db:"id"`
 	Name string `db:"name"`
 }

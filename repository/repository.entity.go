@@ -12,13 +12,14 @@ import (
 // of Table in Schema. Repository and the migration package address tables only
 // through it.
 //
-// Implement both methods on the value receiver so that the entity type and its
+// Implement all methods on the value receiver so that the entity type and its
 // pointer satisfy IEntity; a Repository calls them on a new zero entity. An
 // empty Schema leaves the table unqualified, resolved by the search_path. An
 // entity may also implement IEntityHook.
 type IEntity interface {
 	Table() string
 	Schema() string
+	Indexes() []TableIndex
 }
 
 // IEntityHook is optionally implemented by an entity type T to change every
@@ -189,3 +190,8 @@ func newEntity[T IEntity]() T {
 	}
 	return zero
 }
+
+// NoIndexes supplies Indexes for entities without secondary indexes.
+type NoIndexes struct{}
+
+func (NoIndexes) Indexes() []TableIndex { return nil }

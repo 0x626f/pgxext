@@ -2,11 +2,13 @@ package migration
 
 import (
 	"errors"
+	"github.com/0x626f/pgxext/repository"
 	"slices"
 	"testing"
 )
 
 type constrainedEntity struct {
+	repository.NoIndexes
 	Owner   string  `db:"owner"`
 	Key     string  `db:"key"`
 	TaskID  string  `db:"task_id"`
@@ -51,6 +53,7 @@ func TestNewTableModelMapsTableConstraints(t *testing.T) {
 }
 
 type invalidConstraintEntity struct {
+	repository.NoIndexes
 	Owner string `db:"owner" migrate:"unique"`
 	Key   string `db:"key"`
 	// constraints is the entity's declaration, chosen per test case.

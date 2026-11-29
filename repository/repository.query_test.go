@@ -16,6 +16,7 @@ import (
 
 // testItem maps to the test_repo_items table created by setupDB.
 type testItem struct {
+	NoIndexes
 	ID       int    `db:"id"`
 	Name     string `db:"name"`
 	Score    int    `db:"score"`
@@ -27,6 +28,7 @@ func (testItem) Schema() string { return "" }
 
 // testTag maps to the test_repo_tags table used in JOIN tests.
 type testTag struct {
+	NoIndexes
 	ID    int    `db:"id"`
 	Label string `db:"label"`
 }
@@ -2073,6 +2075,7 @@ type audit struct {
 }
 
 type record struct {
+	NoIndexes
 	audit
 	ID int `db:"id"`
 }

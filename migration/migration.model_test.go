@@ -13,6 +13,7 @@ type auditFields struct {
 }
 
 type modelEntity struct {
+	repository.NoIndexes
 	auditFields
 	ID       int64   `db:"id" migrate:"identity;pk"`
 	Tenant   string  `db:"tenant" migrate:"pk"`
@@ -27,6 +28,7 @@ func (modelEntity) Table() string  { return "models" }
 func (modelEntity) Schema() string { return "app" }
 
 type pointerEntity struct {
+	repository.NoIndexes
 	ID int64 `db:"id"`
 }
 
@@ -34,6 +36,7 @@ func (*pointerEntity) Table() string  { return "pointers" }
 func (*pointerEntity) Schema() string { return "" }
 
 type untaggedEntity struct {
+	repository.NoIndexes
 	Name string
 }
 
@@ -41,6 +44,7 @@ func (untaggedEntity) Table() string  { return "untagged" }
 func (untaggedEntity) Schema() string { return "" }
 
 type duplicateEntity struct {
+	repository.NoIndexes
 	auditFields
 	Creator string `db:"created_by"`
 }
@@ -48,7 +52,9 @@ type duplicateEntity struct {
 func (duplicateEntity) Table() string  { return "duplicates" }
 func (duplicateEntity) Schema() string { return "" }
 
-type addressEntity struct{}
+type addressEntity struct {
+	repository.NoIndexes
+}
 
 func (addressEntity) Table() string  { return "bad-name" }
 func (addressEntity) Schema() string { return "" }
@@ -99,6 +105,7 @@ func TestNewTableModelMapsColumnsAndConstraints(t *testing.T) {
 
 // propertyEntity embeds the repository's entity properties.
 type propertyEntity struct {
+	repository.NoIndexes
 	repository.PrimaryKeyUUIDEntityProperty[propertyEntity]
 	repository.CreatedAtEntityProperty[propertyEntity]
 	repository.UpdatedAtEntityProperty[propertyEntity]
@@ -112,6 +119,7 @@ func (propertyEntity) OnUpdate(*repository.UpdateQuery[propertyEntity]) error { 
 func (propertyEntity) OnDelete(*repository.DeleteQuery[propertyEntity]) error { return nil }
 
 type sequenceEntity struct {
+	repository.NoIndexes
 	repository.PrimaryKeySequenceEntityProperty[sequenceEntity]
 }
 
@@ -178,16 +186,22 @@ func TestNewTableModelAcceptsNilPointersAndEmptyEntities(t *testing.T) {
 	}
 }
 
-func TestNewTableModelsRejectsConflictingEnumsAndTables(t *testing.T) {
+func TestNewTableModelsMergesEnumsAndRejectsDuplicateTables(t *testing.T) {
 	if _, err := newTableModels([]repository.IEntity{modelEntity{}, modelEntity{}}); !errors.Is(err, ErrInvalidEntity) {
 		t.Fatalf("same table twice: err = %v, want ErrInvalidEntity", err)
 	}
-	if _, err := newTableModels([]repository.IEntity{modelEntity{}, otherStateEntity{}}); !errors.Is(err, ErrEnumConflict) {
-		t.Fatalf("conflicting enum: err = %v, want ErrEnumConflict", err)
+	models, err := newTableModels([]repository.IEntity{modelEntity{}, otherStateEntity{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enums, err := mergeTypes(nil, models)
+	if err != nil || len(enums) != 1 || !slices.Equal(enums[0].labels, []string{"OPEN", "CLOSED"}) {
+		t.Fatalf("merged enums = %+v, %v", enums, err)
 	}
 }
 
 type otherStateEntity struct {
+	repository.NoIndexes
 	State string `db:"state" migrate:"type:state[OPEN]"`
 }
 
@@ -195,6 +209,7 @@ func (otherStateEntity) Table() string  { return "others" }
 func (otherStateEntity) Schema() string { return "app" }
 
 type mixedCaseEntity struct {
+	repository.NoIndexes
 	ID int64 `db:"id"`
 }
 
@@ -223,5 +238,15 @@ func TestNamerQuotesKeywordsAndNonLowercaseNames(t *testing.T) {
 	}
 	if got := names.qualified("user", "order"); got != `"user"."order"` {
 		t.Fatalf("qualified = %s", got)
+	}
+}
+
+func TestPlaceMapsNilValueReceiverEntitiesAndRejectsNilEntities(t *testing.T) {
+	model, err := newTableModel(Place((*modelEntity)(nil), "placed"))
+	if err != nil || model.schema != "placed" || len(model.columns) == 0 {
+		t.Fatalf("placed nil pointer = %+v, %v", model, err)
+	}
+	if _, err := newTableModel(Place(nil, "placed")); !errors.Is(err, ErrInvalidEntity) {
+		t.Fatalf("placed nil error = %v", err)
 	}
 }

@@ -125,7 +125,7 @@ func parseTag(tag string) (columnTag, error) {
 func (parsed *columnTag) parseType(value string) error {
 	if name, rest, ok := strings.Cut(value, "["); ok && name != "" && strings.HasSuffix(rest, "]") && rest != "]" {
 		name = strings.TrimSpace(name)
-		if !identifierPattern.MatchString(name) {
+		if !referenceTablePattern.MatchString(name) {
 			return fmt.Errorf("%w: enum name %q is not a lowercase identifier", ErrInvalidTag, name)
 		}
 		var labels []string
@@ -139,7 +139,11 @@ func (parsed *columnTag) parseType(value string) error {
 			}
 			labels = append(labels, label)
 		}
-		parsed.enum = &enumModel{name: name, labels: labels}
+		schema, local, qualified := strings.Cut(name, ".")
+		if !qualified {
+			local, schema = schema, ""
+		}
+		parsed.enum = &enumModel{schema: schema, name: local, labels: labels}
 		return nil
 	}
 	if !sqlTypePattern.MatchString(value) {

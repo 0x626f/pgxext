@@ -11,6 +11,7 @@ const constraintSchema = "pgxext_constraint_test"
 
 // owner is referenced by task through its composite key.
 type owner struct {
+	repository.NoIndexes
 	Tenant string `db:"tenant" migrate:"pk"`
 	ID     string `db:"id" migrate:"pk"`
 	Name   string `db:"name"`
@@ -25,6 +26,7 @@ func (owner) Constraints() []Constraint {
 
 // task references owner by (tenant, owner_id) and checks two columns.
 type task struct {
+	repository.NoIndexes
 	ID       int64  `db:"id" migrate:"identity;pk"`
 	Tenant   string `db:"tenant"`
 	OwnerID  string `db:"owner_id"`
@@ -45,6 +47,7 @@ func (task) Constraints() []Constraint {
 
 // taskRenamed renames owner_id to holder_id; its key must survive.
 type taskRenamed struct {
+	repository.NoIndexes
 	ID       int64  `db:"id" migrate:"identity;pk"`
 	Tenant   string `db:"tenant"`
 	HolderID string `db:"holder_id" migrate:"was:owner_id"`
@@ -65,6 +68,7 @@ func (taskRenamed) Constraints() []Constraint {
 
 // taskUnconstrained no longer declares the table constraints.
 type taskUnconstrained struct {
+	repository.NoIndexes
 	ID       int64  `db:"id" migrate:"identity;pk"`
 	Tenant   string `db:"tenant"`
 	HolderID string `db:"holder_id"`
@@ -79,7 +83,7 @@ func (taskUnconstrained) Schema() string { return constraintSchema }
 func constraintNames(t *testing.T, migrator *Migrator, table string) []string {
 	t.Helper()
 	ds := migrator.source
-	rows, err := ds.Query(t.Context(), "SELECT conname::text FROM pg_constraint WHERE conrelid = $1::regclass ORDER BY conname", constraintSchema+"."+table)
+	rows, err := ds.Query(t.Context(), "SELECT conname::text FROM pg_constraint WHERE contype <> 'n' AND conrelid = $1::regclass ORDER BY conname", constraintSchema+"."+table)
 	if err != nil {
 		t.Fatalf("read constraints: %v", err)
 	}
@@ -104,7 +108,7 @@ func TestUpCreatesAndEnforcesTableConstraints(t *testing.T) {
 	ctx := t.Context()
 	migrator := NewMigrator(ds)
 
-	if err := migrator.Up(ctx, task{}, owner{}); err != nil {
+	if err := migrator.Up(ctx, nil, task{}, owner{}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 	requireSynchronized(t, migrator, task{}, owner{})
@@ -154,16 +158,17 @@ func TestUpKeepsTableConstraintsOnRenameAndDropsUndeclaredOnes(t *testing.T) {
 	isolate(t, ds, constraintSchema)
 	ctx := t.Context()
 	migrator := NewMigrator(ds)
-	if err := migrator.Up(ctx, owner{}, task{}); err != nil {
+	if err := migrator.Up(ctx, nil, owner{}, task{}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
+	requireSynchronized(t, migrator, owner{}, task{})
 
-	plan, err := migrator.PlanUp(ctx, owner{}, taskRenamed{})
+	plan, err := migrator.PlanUp(ctx, nil, owner{}, taskRenamed{})
 	if err != nil {
 		t.Fatalf("PlanUp renamed: %v", err)
 	}
 	// The rename changes the key's name, so the key is replaced, never lost.
-	if err := migrator.Up(ctx, owner{}, taskRenamed{}); err != nil {
+	if err := migrator.Up(ctx, nil, owner{}, taskRenamed{}); err != nil {
 		t.Fatalf("Up renamed: %v\nplan:\n%s", err, plan)
 	}
 	requireSynchronized(t, migrator, owner{}, taskRenamed{})
@@ -172,7 +177,7 @@ func TestUpKeepsTableConstraintsOnRenameAndDropsUndeclaredOnes(t *testing.T) {
 		t.Fatalf("constraints after rename = %v, want %v", names, want)
 	}
 
-	if err := migrator.Up(ctx, owner{}, taskUnconstrained{}); err != nil {
+	if err := migrator.Up(ctx, nil, owner{}, taskUnconstrained{}); err != nil {
 		t.Fatalf("Up unconstrained: %v", err)
 	}
 	requireSynchronized(t, migrator, owner{}, taskUnconstrained{})

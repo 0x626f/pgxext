@@ -18,6 +18,7 @@ const testSchema = "pgxext_migration_test"
 
 // accountV1 is the first shape of the accounts table.
 type accountV1 struct {
+	repository.NoIndexes
 	ID        int64     `db:"id" migrate:"identity;pk"`
 	Email     string    `db:"email" migrate:"unique"`
 	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,INACTIVE];default:'ACTIVE'"`
@@ -34,6 +35,7 @@ func (accountV1) Schema() string { return testSchema }
 // accountV2 renames email, drops nickname, retypes balance with a new check,
 // appends an enum label, adds score and makes tags nullable.
 type accountV2 struct {
+	repository.NoIndexes
 	ID        int64     `db:"id" migrate:"identity;pk"`
 	Login     string    `db:"login" migrate:"unique;was:email"`
 	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,INACTIVE,BLOCKED];default:'ACTIVE'"`
@@ -48,6 +50,7 @@ func (accountV2) Schema() string { return testSchema }
 
 // accountV3 removes the INACTIVE label, which recreates the enum type.
 type accountV3 struct {
+	repository.NoIndexes
 	ID        int64     `db:"id" migrate:"identity;pk"`
 	Login     string    `db:"login" migrate:"unique"`
 	Status    string    `db:"status" migrate:"type:account_status[ACTIVE,BLOCKED];default:'BLOCKED'"`
@@ -63,6 +66,7 @@ func (accountV3) Schema() string { return testSchema }
 // session references accounts; it is listed first to check that foreign
 // keys do not depend on the entity order.
 type session struct {
+	repository.NoIndexes
 	ID        string `db:"id" migrate:"type:uuid;pk;default:gen_random_uuid()"`
 	AccountID int64  `db:"account_id" migrate:"references:pgxext_migration_test.accounts(id);on_delete:cascade"`
 }
@@ -71,14 +75,16 @@ func (session) Table() string  { return "sessions" }
 func (session) Schema() string { return testSchema }
 
 // marker has no columns.
-type marker struct{}
+type marker struct {
+	repository.NoIndexes
+}
 
 func (marker) Table() string  { return "markers" }
 func (marker) Schema() string { return testSchema }
 
 func requireSynchronized(t *testing.T, migrator *Migrator, entities ...repository.IEntity) {
 	t.Helper()
-	plan, err := migrator.PlanUp(t.Context(), entities...)
+	plan, err := migrator.PlanUp(t.Context(), nil, entities...)
 	if err != nil {
 		t.Fatalf("PlanUp: %v", err)
 	}
@@ -106,7 +112,7 @@ func TestUpCreatesTablesInAnyOrderAndIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	migrator := NewMigrator(ds)
 
-	if err := migrator.Up(ctx, session{}, accountV1{}, marker{}); err != nil {
+	if err := migrator.Up(ctx, nil, session{}, accountV1{}, marker{}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 	requireSynchronized(t, migrator, session{}, accountV1{}, marker{})
@@ -141,21 +147,22 @@ func TestUpSynchronizesAChangedEntityAndKeepsData(t *testing.T) {
 	isolate(t, ds, testSchema)
 	ctx := t.Context()
 	migrator := NewMigrator(ds)
-	if err := migrator.Up(ctx, accountV1{}, session{}); err != nil {
+	if err := migrator.Up(ctx, nil, accountV1{}, session{}); err != nil {
 		t.Fatalf("Up v1: %v", err)
 	}
+	requireSynchronized(t, migrator, accountV1{}, session{})
 	if _, err := ds.Exec(ctx, "INSERT INTO "+testSchema+".accounts (email, balance, nickname) VALUES ('kept@example.com', 5, 'nick')"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	plan, err := migrator.PlanUp(ctx, accountV2{}, session{})
+	plan, err := migrator.PlanUp(ctx, nil, accountV2{}, session{})
 	if err != nil {
 		t.Fatalf("PlanUp v2: %v", err)
 	}
 	for _, want := range []string{
 		"ALTER TABLE " + testSchema + ".accounts DROP CONSTRAINT accounts_email_key",
 		"ALTER TABLE " + testSchema + ".accounts RENAME COLUMN email TO login",
-		"ALTER TYPE " + testSchema + ".account_status ADD VALUE 'BLOCKED'",
+		"ALTER TYPE " + testSchema + ".account_status ADD VALUE IF NOT EXISTS 'BLOCKED' AFTER 'INACTIVE'",
 		"ALTER TABLE " + testSchema + ".accounts DROP COLUMN nickname",
 		"ALTER TABLE " + testSchema + ".accounts ADD COLUMN score integer NOT NULL DEFAULT 7",
 		"ALTER TABLE " + testSchema + ".accounts ALTER COLUMN tags DROP NOT NULL",
@@ -166,7 +173,7 @@ func TestUpSynchronizesAChangedEntityAndKeepsData(t *testing.T) {
 		}
 	}
 
-	if err := migrator.Up(ctx, accountV2{}, session{}); err != nil {
+	if err := migrator.Up(ctx, nil, accountV2{}, session{}); err != nil {
 		t.Fatalf("Up v2: %v", err)
 	}
 	requireSynchronized(t, migrator, accountV2{}, session{})
@@ -186,22 +193,23 @@ func TestUpRecreatesAnEnumWhoseLabelsWereRemoved(t *testing.T) {
 	ds := integrationDS(t)
 	isolate(t, ds, testSchema)
 	ctx := t.Context()
-	migrator := NewMigrator(ds)
-	if err := migrator.Up(ctx, accountV2{}); err != nil {
+	migrator := NewMigrator(ds, WithStrictTypes())
+	if err := migrator.Up(ctx, nil, accountV2{}); err != nil {
 		t.Fatalf("Up v2: %v", err)
 	}
+	requireSynchronized(t, migrator, accountV2{})
 	if _, err := ds.Exec(ctx, "INSERT INTO "+testSchema+".accounts (login, status) VALUES ('a', 'BLOCKED')"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	plan, err := migrator.PlanUp(ctx, accountV3{})
+	plan, err := migrator.PlanUp(ctx, nil, accountV3{})
 	if err != nil {
 		t.Fatalf("PlanUp v3: %v", err)
 	}
 	if want := "ALTER TYPE " + testSchema + ".account_status RENAME TO account_status_replaced"; !slices.Contains(plan.Statements(), want) {
 		t.Fatalf("plan lacks %q:\n%s", want, plan)
 	}
-	if err := migrator.Up(ctx, accountV3{}); err != nil {
+	if err := migrator.Up(ctx, nil, accountV3{}); err != nil {
 		t.Fatalf("Up v3: %v", err)
 	}
 	requireSynchronized(t, migrator, accountV3{})
@@ -224,7 +232,7 @@ func TestPlansDoNotChangeTheDatabaseAndDownDropsTablesAndEnums(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "up.sql")
 	migrator := NewMigrator(ds, WithSQLFile(file))
 
-	plan, err := migrator.PlanUp(ctx, accountV1{}, session{})
+	plan, err := migrator.PlanUp(ctx, nil, accountV1{}, session{})
 	if err != nil {
 		t.Fatalf("PlanUp: %v", err)
 	}
@@ -235,9 +243,10 @@ func TestPlansDoNotChangeTheDatabaseAndDownDropsTablesAndEnums(t *testing.T) {
 		t.Fatal("PlanUp created the schema")
 	}
 
-	if err := migrator.Up(ctx, accountV1{}, session{}); err != nil {
+	if err := migrator.Up(ctx, nil, accountV1{}, session{}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
+	requireSynchronized(t, migrator, accountV1{}, session{})
 	written, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatalf("read SQL file: %v", err)
@@ -246,7 +255,7 @@ func TestPlansDoNotChangeTheDatabaseAndDownDropsTablesAndEnums(t *testing.T) {
 		t.Fatalf("SQL file:\n%s\nwant the plan:\n%s", written, plan)
 	}
 
-	down, err := migrator.PlanDown(ctx, accountV1{}, session{})
+	down, err := migrator.PlanDown(ctx, nil, accountV1{}, session{})
 	if err != nil {
 		t.Fatalf("PlanDown: %v", err)
 	}
@@ -259,13 +268,13 @@ func TestPlansDoNotChangeTheDatabaseAndDownDropsTablesAndEnums(t *testing.T) {
 	if !slices.Equal(down.Statements(), want) {
 		t.Fatalf("down plan = %q, want %q", down.Statements(), want)
 	}
-	if err := migrator.Down(context.Background(), accountV1{}, session{}); err != nil {
+	if err := migrator.Down(context.Background(), nil, accountV1{}, session{}); err != nil {
 		t.Fatalf("Down: %v", err)
 	}
 	if exists := queryValue[bool](t, ds, "SELECT to_regclass('"+testSchema+".accounts') IS NOT NULL OR to_regtype('"+testSchema+".account_status') IS NOT NULL"); exists {
 		t.Fatal("Down left the table or the enum type")
 	}
-	if again, err := migrator.PlanDown(ctx, accountV1{}, session{}); err != nil || !again.Empty() {
+	if again, err := migrator.PlanDown(ctx, nil, accountV1{}, session{}); err != nil || !again.Empty() {
 		t.Fatalf("second PlanDown = %v, %v; want empty", again, err)
 	}
 }
@@ -281,13 +290,14 @@ func exec(t *testing.T, ds *pgxext.DataSource, sql string) {
 // upTo runs Up with entities and checks that the database then matches them.
 func upTo(t *testing.T, migrator *Migrator, entities ...repository.IEntity) {
 	t.Helper()
-	if err := migrator.Up(t.Context(), entities...); err != nil {
+	if err := migrator.Up(t.Context(), nil, entities...); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 	requireSynchronized(t, migrator, entities...)
 }
 
 type flagsV1 struct {
+	repository.NoIndexes
 	Flag int32 `db:"flag"`
 }
 
@@ -295,6 +305,7 @@ func (flagsV1) Table() string  { return "flags" }
 func (flagsV1) Schema() string { return testSchema }
 
 type flagsBoolean struct {
+	repository.NoIndexes
 	Flag bool `db:"flag"`
 }
 
@@ -302,6 +313,7 @@ func (flagsBoolean) Table() string  { return "flags" }
 func (flagsBoolean) Schema() string { return testSchema }
 
 type flagsForced struct {
+	repository.NoIndexes
 	Flag bool `db:"flag" migrate:"force"`
 }
 
@@ -315,7 +327,7 @@ func TestUpRefusesExplicitCastsFromNonStringTypesUnlessForced(t *testing.T) {
 	upTo(t, migrator, flagsV1{})
 	exec(t, ds, "INSERT INTO "+testSchema+".flags VALUES (5)")
 
-	if err := migrator.Up(t.Context(), flagsBoolean{}); !errors.Is(err, ErrLossyChange) {
+	if err := migrator.Up(t.Context(), nil, flagsBoolean{}); !errors.Is(err, ErrLossyChange) {
 		t.Fatalf("integer to boolean: err = %v, want ErrLossyChange", err)
 	}
 	if flag := queryValue[int32](t, ds, "SELECT flag FROM "+testSchema+".flags"); flag != 5 {
@@ -329,6 +341,7 @@ func TestUpRefusesExplicitCastsFromNonStringTypesUnlessForced(t *testing.T) {
 }
 
 type keyedV1 struct {
+	repository.NoIndexes
 	A int64 `db:"a" migrate:"pk"`
 	B int64 `db:"b"`
 }
@@ -338,6 +351,7 @@ func (keyedV1) Schema() string { return testSchema }
 
 // keyedV2 moves the primary key to b and makes a nullable.
 type keyedV2 struct {
+	repository.NoIndexes
 	A *int64 `db:"a"`
 	B int64  `db:"b" migrate:"pk"`
 }
@@ -346,6 +360,7 @@ func (keyedV2) Table() string  { return "keyed" }
 func (keyedV2) Schema() string { return testSchema }
 
 type codedV1 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"check:length(code) = 3"`
 }
 
@@ -354,6 +369,7 @@ func (codedV1) Schema() string { return testSchema }
 
 // codedV2 retypes code with a check that only applies to the new type.
 type codedV2 struct {
+	repository.NoIndexes
 	Code int32 `db:"code" migrate:"check:code > 0"`
 }
 
@@ -361,6 +377,7 @@ func (codedV2) Table() string  { return "coded" }
 func (codedV2) Schema() string { return testSchema }
 
 type gradedV1 struct {
+	repository.NoIndexes
 	Grade string `db:"grade" migrate:"type:grade[A,B,C];check:grade <> 'B'"`
 }
 
@@ -369,6 +386,7 @@ func (gradedV1) Schema() string { return testSchema }
 
 // gradedV2 removes a label, which recreates the type under the check.
 type gradedV2 struct {
+	repository.NoIndexes
 	Grade string `db:"grade" migrate:"type:grade[A,B];check:grade <> 'B'"`
 }
 
@@ -397,6 +415,7 @@ func TestUpReleasesConstraintsBeforeChangingTheirColumns(t *testing.T) {
 }
 
 type parentV1 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(10);unique"`
 }
 
@@ -404,6 +423,7 @@ func (parentV1) Table() string  { return "parents" }
 func (parentV1) Schema() string { return testSchema }
 
 type childV1 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(10);references:parents(code)"`
 }
 
@@ -412,6 +432,7 @@ func (childV1) Schema() string { return testSchema }
 
 // parentV2 and childV2 remove the unique key and the foreign key on it.
 type parentV2 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(10)"`
 }
 
@@ -419,6 +440,7 @@ func (parentV2) Table() string  { return "parents" }
 func (parentV2) Schema() string { return testSchema }
 
 type childV2 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(10)"`
 }
 
@@ -427,6 +449,7 @@ func (childV2) Schema() string { return testSchema }
 
 // parentV3 widens the code that a table outside the run references.
 type parentV3 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(20);unique"`
 }
 
@@ -468,12 +491,13 @@ func TestDownDropsTablesThatReferenceEachOtherInAnyOrder(t *testing.T) {
 	upTo(t, migrator, parentV1{}, childV1{})
 	// Reverse order would drop children first; pass the parent last to make
 	// Down drop the parent first.
-	if err := migrator.Down(t.Context(), childV1{}, parentV1{}); err != nil {
+	if err := migrator.Down(t.Context(), nil, childV1{}, parentV1{}); err != nil {
 		t.Fatalf("Down: %v", err)
 	}
 }
 
 type levelV1 struct {
+	repository.NoIndexes
 	Level string `db:"level" migrate:"type:level[LOW,HIGH];default:'LOW'"`
 }
 
@@ -482,6 +506,7 @@ func (levelV1) Schema() string { return testSchema }
 
 // levelV2 adds a label and uses it as the default in the same run.
 type levelV2 struct {
+	repository.NoIndexes
 	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP];default:'TOP'"`
 }
 
@@ -502,6 +527,7 @@ func TestUpUsesALabelItAddsInTheSameRun(t *testing.T) {
 }
 
 type sequencedV1 struct {
+	repository.NoIndexes
 	ID     *int64 `db:"id"`
 	Serial int64  `db:"serial" migrate:"default:nextval('pgxext_migration_test.serials')"`
 }
@@ -511,6 +537,7 @@ func (sequencedV1) Schema() string { return testSchema }
 
 // sequencedV2 makes a nullable column and a defaulted column identities.
 type sequencedV2 struct {
+	repository.NoIndexes
 	ID     int64 `db:"id" migrate:"identity"`
 	Serial int64 `db:"serial" migrate:"identity"`
 }
@@ -531,6 +558,7 @@ func TestUpAddsIdentityToNullableAndDefaultedColumns(t *testing.T) {
 }
 
 type legacy struct {
+	repository.NoIndexes
 	Name string `db:"name"`
 }
 
@@ -556,6 +584,7 @@ func TestUpQuotesNamesReadFromTheCatalog(t *testing.T) {
 }
 
 type orderEntity struct {
+	repository.NoIndexes
 	User int64  `db:"user" migrate:"pk"`
 	Time string `db:"time" migrate:"unique"`
 }
@@ -564,6 +593,7 @@ func (orderEntity) Table() string  { return "order" }
 func (orderEntity) Schema() string { return testSchema }
 
 type groupEntity struct {
+	repository.NoIndexes
 	Order int64 `db:"order" migrate:"references:order(user)"`
 }
 
@@ -583,6 +613,7 @@ func TestUpQuotesKeywordNames(t *testing.T) {
 }
 
 type keyParentV1 struct {
+	repository.NoIndexes
 	ID   int64  `db:"id" migrate:"pk"`
 	UUID string `db:"uuid"`
 }
@@ -592,6 +623,7 @@ func (keyParentV1) Schema() string { return testSchema }
 
 // keyParentV2 moves the primary key to uuid while id stays unique.
 type keyParentV2 struct {
+	repository.NoIndexes
 	ID   int64  `db:"id" migrate:"unique"`
 	UUID string `db:"uuid" migrate:"pk"`
 }
@@ -600,6 +632,7 @@ func (keyParentV2) Table() string  { return "key_parents" }
 func (keyParentV2) Schema() string { return testSchema }
 
 type keyChild struct {
+	repository.NoIndexes
 	ParentID int64 `db:"parent_id" migrate:"references:key_parents(id)"`
 }
 
@@ -620,6 +653,7 @@ func TestUpReleasesForeignKeysThatDependOnAReleasedKey(t *testing.T) {
 }
 
 type renamedKeyV1 struct {
+	repository.NoIndexes
 	ID int64 `db:"id" migrate:"pk"`
 }
 
@@ -627,6 +661,7 @@ func (renamedKeyV1) Table() string  { return "renamed_keys" }
 func (renamedKeyV1) Schema() string { return testSchema }
 
 type renamedKeyV2 struct {
+	repository.NoIndexes
 	Key int64 `db:"key" migrate:"pk;was:id"`
 }
 
@@ -640,7 +675,7 @@ func TestUpKeepsKeysWhenOnlyAColumnIsRenamed(t *testing.T) {
 	upTo(t, migrator, renamedKeyV1{})
 	exec(t, ds, "CREATE TABLE "+testSchema+".outside_keys (id bigint REFERENCES "+testSchema+".renamed_keys(id))")
 
-	plan, err := migrator.PlanUp(t.Context(), renamedKeyV2{})
+	plan, err := migrator.PlanUp(t.Context(), nil, renamedKeyV2{})
 	if err != nil {
 		t.Fatalf("PlanUp: %v", err)
 	}
@@ -651,6 +686,7 @@ func TestUpKeepsKeysWhenOnlyAColumnIsRenamed(t *testing.T) {
 }
 
 type outsideParentV1 struct {
+	repository.NoIndexes
 	Code string `db:"code" migrate:"type:varchar(10);unique"`
 }
 
@@ -659,6 +695,7 @@ func (outsideParentV1) Schema() string { return testSchema }
 
 // outsideParentV2 renames and widens the column an outside key references.
 type outsideParentV2 struct {
+	repository.NoIndexes
 	Login string `db:"login" migrate:"type:varchar(20);unique;was:code"`
 }
 
@@ -682,6 +719,7 @@ func TestUpRestoresOutsideForeignKeysOnRenamedColumns(t *testing.T) {
 }
 
 type counterV1 struct {
+	repository.NoIndexes
 	N int64 `db:"n" migrate:"pk"`
 }
 
@@ -689,6 +727,7 @@ func (counterV1) Table() string  { return "counters" }
 func (counterV1) Schema() string { return testSchema }
 
 type counterV2 struct {
+	repository.NoIndexes
 	N int64 `db:"n" migrate:"pk;identity"`
 }
 
@@ -708,6 +747,7 @@ func TestUpAdvancesANewIdentityPastStoredValues(t *testing.T) {
 }
 
 type tierV1 struct {
+	repository.NoIndexes
 	Tier  string   `db:"tier" migrate:"type:tier[A,B,C]"`
 	Tiers []string `db:"tiers" migrate:"type:pgxext_migration_test.tier[]"`
 	Other *string  `db:"other" migrate:"type:pgxext_migration_test.tier"`
@@ -718,6 +758,7 @@ func (tierV1) Schema() string { return testSchema }
 
 // tierV2 removes C, which recreates the type under every column that uses it.
 type tierV2 struct {
+	repository.NoIndexes
 	Tier  string   `db:"tier" migrate:"type:tier[A,B]"`
 	Tiers []string `db:"tiers" migrate:"type:pgxext_migration_test.tier[]"`
 	Other *string  `db:"other" migrate:"type:pgxext_migration_test.tier"`
@@ -729,7 +770,7 @@ func (tierV2) Schema() string { return testSchema }
 func TestUpRecreatesAnEnumUnderArrayAndTypedColumns(t *testing.T) {
 	ds := integrationDS(t)
 	isolate(t, ds, testSchema)
-	migrator := NewMigrator(ds)
+	migrator := NewMigrator(ds, WithStrictTypes())
 	upTo(t, migrator, tierV1{})
 	exec(t, ds, "INSERT INTO "+testSchema+".tiers VALUES ('A', '{A,B}', 'B')")
 	upTo(t, migrator, tierV2{})
@@ -741,10 +782,10 @@ func TestUpRecreatesAnEnumUnderArrayAndTypedColumns(t *testing.T) {
 func TestUpRefusesRecreatingAnEnumUsedOutsideTheRun(t *testing.T) {
 	ds := integrationDS(t)
 	isolate(t, ds, testSchema)
-	migrator := NewMigrator(ds)
+	migrator := NewMigrator(ds, WithStrictTypes())
 	upTo(t, migrator, tierV1{})
 	exec(t, ds, "CREATE TABLE "+testSchema+".outside_tiers (tier "+testSchema+".tier)")
-	if err := migrator.Up(t.Context(), tierV2{}); !errors.Is(err, ErrEnumInUse) {
+	if err := migrator.Up(t.Context(), nil, tierV2{}); !errors.Is(err, ErrEnumInUse) {
 		t.Fatalf("Up err = %v, want ErrEnumInUse", err)
 	}
 	labels := queryValue[[]string](t, ds, "SELECT array_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = '"+testSchema+".tier'::regtype")
@@ -754,6 +795,7 @@ func TestUpRefusesRecreatingAnEnumUsedOutsideTheRun(t *testing.T) {
 }
 
 type noteV1 struct {
+	repository.NoIndexes
 	Level string `db:"level"`
 }
 
@@ -762,6 +804,7 @@ func (noteV1) Schema() string { return testSchema }
 
 // noteV2 converts text holding a label that the same run adds.
 type noteV2 struct {
+	repository.NoIndexes
 	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP]"`
 }
 
@@ -769,6 +812,7 @@ func (noteV2) Table() string  { return "notes" }
 func (noteV2) Schema() string { return testSchema }
 
 type levelV3 struct {
+	repository.NoIndexes
 	Level string `db:"level" migrate:"type:level[LOW,HIGH,TOP]"`
 }
 

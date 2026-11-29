@@ -13,6 +13,7 @@ import (
 )
 
 type repositoryNotificationItem struct {
+	repository.NoIndexes
 	ID     int    `db:"id"`
 	Name   string `db:"name"`
 	Status string `db:"status"`

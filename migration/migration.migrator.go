@@ -23,11 +23,14 @@ const datatypeMismatch = "42804"
 // the desired column types, defaults and constraints for comparison.
 const probeTable = "pg_temp.pgxext_probe"
 
-// Migrator synchronizes tables with entities. Every run is one transaction:
-// it either applies the whole plan or nothing.
+// Migrator synchronizes types and tables with declarations. Additive types
+// commit before the entity transaction so defaults can use new labels. Strict
+// type recreation and entities share one transaction. Plans always roll back.
 type Migrator struct {
-	source  *pgxext.DataSource
-	sqlFile string
+	source      *pgxext.DataSource
+	strictTypes bool
+	lockKey     string
+	sqlFile     string
 }
 
 // Option configures a Migrator.
@@ -43,7 +46,7 @@ func WithSQLFile(path string) Option {
 
 // NewMigrator creates a Migrator that runs on source.
 func NewMigrator(source *pgxext.DataSource, options ...Option) *Migrator {
-	migrator := &Migrator{source: source}
+	migrator := &Migrator{source: source, lockKey: lockKey}
 	for _, option := range options {
 		option(migrator)
 	}
@@ -57,8 +60,12 @@ func NewMigrator(source *pgxext.DataSource, options ...Option) *Migrator {
 // the entity does not declare are dropped, with their data. Foreign keys are
 // added after every table exists, so entities may reference each other in any
 // order.
-func (migrator *Migrator) Up(ctx context.Context, entities ...repository.IEntity) error {
-	_, err := migrator.run(ctx, entities, (*synchronizer).up, true)
+func (migrator *Migrator) Up(
+	ctx context.Context,
+	types []IType,
+	entities ...repository.IEntity,
+) error {
+	_, err := migrator.run(ctx, types, entities, (*synchronizer).up, true, true)
 	return err
 }
 
@@ -66,28 +73,42 @@ func (migrator *Migrator) Up(ctx context.Context, entities ...repository.IEntity
 // in reverse order, and then the enum types they declared that no column uses
 // any more. Schemas are kept. A foreign key of a table outside the run that
 // references one of the tables makes Down fail.
-func (migrator *Migrator) Down(ctx context.Context, entities ...repository.IEntity) error {
-	_, err := migrator.run(ctx, entities, (*synchronizer).down, true)
+func (migrator *Migrator) Down(
+	ctx context.Context,
+	types []IType,
+	entities ...repository.IEntity,
+) error {
+	_, err := migrator.run(ctx, types, entities, (*synchronizer).down, true, false)
 	return err
 }
 
 // PlanUp returns the SQL that Up would run, running it in a transaction that
 // is rolled back.
-func (migrator *Migrator) PlanUp(ctx context.Context, entities ...repository.IEntity) (*Plan, error) {
-	return migrator.run(ctx, entities, (*synchronizer).up, false)
+func (migrator *Migrator) PlanUp(
+	ctx context.Context,
+	types []IType,
+	entities ...repository.IEntity,
+) (*Plan, error) {
+	return migrator.run(ctx, types, entities, (*synchronizer).up, false, true)
 }
 
 // PlanDown returns the SQL that Down would run, running it in a transaction
 // that is rolled back.
-func (migrator *Migrator) PlanDown(ctx context.Context, entities ...repository.IEntity) (*Plan, error) {
-	return migrator.run(ctx, entities, (*synchronizer).down, false)
+func (migrator *Migrator) PlanDown(
+	ctx context.Context,
+	types []IType,
+	entities ...repository.IEntity,
+) (*Plan, error) {
+	return migrator.run(ctx, types, entities, (*synchronizer).down, false, false)
 }
 
 func (migrator *Migrator) run(
 	ctx context.Context,
+	types []IType,
 	entities []repository.IEntity,
 	direction func(*synchronizer, context.Context, []tableModel) error,
 	commit bool,
+	up bool,
 ) (*Plan, error) {
 	models, err := newTableModels(entities)
 	if err != nil {
@@ -96,23 +117,98 @@ func (migrator *Migrator) run(
 	if migrator.source == nil {
 		return nil, ErrNilDataSource
 	}
+	enums, err := mergeTypes(types, models)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := migrator.source.NewTransaction(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
-		return nil, err
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	start := func() (*synchronizer, error) {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, migrator.lockKey); err != nil {
+			return nil, err
+		}
+		keywords, err := readKeywords(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		return &synchronizer{tx: tx, plan: &Plan{}, names: namer{keywords: keywords}, replacedTypes: map[string]struct{}{}}, nil
 	}
-	keywords, err := readKeywords(ctx, tx)
+	sync, err := start()
 	if err != nil {
 		return nil, err
 	}
-	sync := &synchronizer{tx: tx, plan: &Plan{}, names: namer{keywords: keywords}, replacedTypes: map[string]struct{}{}}
+	if up {
+		if err := sync.resolveTypes(ctx, models, enums); err != nil {
+			return nil, err
+		}
+		if migrator.strictTypes {
+			if err := sync.schemas(ctx, models); err != nil {
+				return nil, err
+			}
+			for _, enum := range enums {
+				if enum.schema != "" {
+					if err := sync.schemas(ctx, []tableModel{{schema: enum.schema}}); err != nil {
+						return nil, err
+					}
+				}
+				if err := sync.enum(ctx, enum, models); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if !commit {
+				if _, err := tx.Exec(ctx, "SAVEPOINT pgxext_types"); err != nil {
+					return nil, err
+				}
+			}
+			if err := sync.additiveTypes(ctx, enums); err != nil {
+				return nil, err
+			}
+			if commit {
+				if err := tx.Commit(ctx); err != nil {
+					return nil, err
+				}
+				plan := sync.plan
+				tx, err = migrator.source.NewTransaction(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sync, err = start()
+				if err != nil {
+					return nil, err
+				}
+				sync.plan = plan
+			} else {
+				// Replace only enums with newly added labels in the rolled-back
+				// planning transaction. This permits defaults to use those labels.
+				if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgxext_types"); err != nil {
+					return nil, err
+				}
+				if err := sync.preparePlannedTypes(ctx, enums, models); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := sync.resolveTypes(ctx, models, enums); err != nil {
+			return nil, err
+		}
+	}
 	if err := direction(sync, ctx, models); err != nil {
 		return nil, err
 	}
+	if !up {
+		if err := sync.dropTypes(ctx, enums); err != nil {
+			return nil, err
+		}
+	}
+
 	if !commit {
 		return sync.plan, nil
 	}
@@ -127,11 +223,9 @@ func (migrator *Migrator) run(
 	return sync.plan, nil
 }
 
-// newTableModels maps every entity, rejecting two entities of one table and
-// one enum type declared with different labels.
+// newTableModels maps every entity, rejecting two entities of one table.
 func newTableModels(entities []repository.IEntity) ([]tableModel, error) {
 	models := make([]tableModel, 0, len(entities))
-	enums := map[string][]string{}
 	for _, entity := range entities {
 		model, err := newTableModel(entity)
 		if err != nil {
@@ -140,12 +234,7 @@ func newTableModels(entities []repository.IEntity) ([]tableModel, error) {
 		if slices.ContainsFunc(models, func(other tableModel) bool { return other.name() == model.name() }) {
 			return nil, fmt.Errorf("%w: table %s is mapped by two entities", ErrInvalidEntity, model.name())
 		}
-		for _, enum := range model.enums() {
-			if labels, ok := enums[enum.qualifiedName()]; ok && !slices.Equal(labels, enum.labels) {
-				return nil, fmt.Errorf("%w: %s is declared as %v and %v", ErrEnumConflict, enum.qualifiedName(), labels, enum.labels)
-			}
-			enums[enum.qualifiedName()] = enum.labels
-		}
+
 		models = append(models, model)
 	}
 	return models, nil
@@ -186,9 +275,6 @@ func (sync *synchronizer) apply(ctx context.Context, statement string) error {
 
 func (sync *synchronizer) up(ctx context.Context, models []tableModel) error {
 	if err := sync.schemas(ctx, models); err != nil {
-		return err
-	}
-	if err := sync.enums(ctx, models); err != nil {
 		return err
 	}
 	if err := sync.release(ctx, models); err != nil {
@@ -278,32 +364,7 @@ func (sync *synchronizer) down(ctx context.Context, models []tableModel) error {
 			return err
 		}
 	}
-	dropped := map[string]struct{}{}
-	for _, model := range models {
-		for _, enum := range model.enums() {
-			if _, done := dropped[enum.qualifiedName()]; done {
-				continue
-			}
-			dropped[enum.qualifiedName()] = struct{}{}
-			name := enum.sqlName(sync.names)
-			_, exists, err := readEnum(ctx, sync.tx, name)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				continue
-			}
-			used, err := typeInUse(ctx, sync.tx, name)
-			if err != nil {
-				return err
-			}
-			if !used {
-				if err := sync.apply(ctx, "DROP TYPE "+name); err != nil {
-					return err
-				}
-			}
-		}
-	}
+
 	return nil
 }
 
@@ -321,27 +382,6 @@ func (sync *synchronizer) schemas(ctx context.Context, models []tableModel) erro
 		}
 		if !exists {
 			if err := sync.apply(ctx, "CREATE SCHEMA "+sync.names.quote(model.schema)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// enums creates missing enum types and appends new labels. A type whose
-// labels were removed or reordered, or whose new labels this run uses (in a
-// default, a check or a column converted to the type), is renamed and
-// recreated; every column of the run that uses it moves to the new type, and
-// the old type is dropped last.
-func (sync *synchronizer) enums(ctx context.Context, models []tableModel) error {
-	seen := map[string]struct{}{}
-	for _, model := range models {
-		for _, enum := range model.enums() {
-			if _, done := seen[enum.qualifiedName()]; done {
-				continue
-			}
-			seen[enum.qualifiedName()] = struct{}{}
-			if err := sync.enum(ctx, enum, models); err != nil {
 				return err
 			}
 		}
@@ -380,7 +420,7 @@ func (sync *synchronizer) enum(ctx context.Context, enum enumModel, models []tab
 		return err
 	}
 	replaced := enum.name + "_replaced"
-	replaced = replaced[:min(len(replaced), maxIdentifier)]
+	replaced = derivedName(replaced)
 	if err := sync.apply(ctx, "ALTER TYPE "+name+" RENAME TO "+sync.names.quote(replaced)); err != nil {
 		return err
 	}
@@ -426,7 +466,7 @@ func (sync *synchronizer) labelsUsed(ctx context.Context, enum enumModel, models
 			return false, err
 		}
 		for _, column := range model.columns {
-			if column.enum == nil || column.enum.qualifiedName() != enum.qualifiedName() {
+			if (column.enum == nil || column.enum.qualifiedName() != enum.qualifiedName()) && strings.TrimSuffix(column.sqlType, "[]") != enum.qualifiedName() {
 				continue
 			}
 			index := slices.IndexFunc(columns, func(live liveColumn) bool {
@@ -520,6 +560,13 @@ func (sync *synchronizer) release(ctx context.Context, models []tableModel) erro
 			continue
 		}
 		managed[name] = struct{}{}
+		indexes, err := sync.releasedIndexes(ctx, model)
+		if err != nil {
+			return err
+		}
+		for _, index := range indexes {
+			released[index] = struct{}{}
+		}
 		columns, err := readColumns(ctx, sync.tx, model.sqlName(sync.names))
 		if err != nil {
 			return err
@@ -638,7 +685,13 @@ func (sync *synchronizer) table(ctx context.Context, model tableModel) error {
 		return err
 	}
 	if exists {
-		return sync.columns(ctx, model)
+		if err := sync.checkPartitioning(ctx, model); err != nil {
+			return err
+		}
+		if err := sync.columns(ctx, model); err != nil {
+			return err
+		}
+		return sync.partitions(ctx, model)
 	}
 	var parts []string
 	for _, column := range model.columns {
@@ -649,7 +702,10 @@ func (sync *synchronizer) table(ctx context.Context, model tableModel) error {
 			parts = append(parts, "CONSTRAINT "+sync.names.quote(constraint.name)+" "+constraint.definition)
 		}
 	}
-	return sync.apply(ctx, "CREATE TABLE "+model.sqlName(sync.names)+" ("+strings.Join(parts, ", ")+")")
+	if err := sync.apply(ctx, "CREATE TABLE "+model.sqlName(sync.names)+" ("+strings.Join(parts, ", ")+")"+model.partitionSQL(sync.names)); err != nil {
+		return err
+	}
+	return sync.partitions(ctx, model)
 }
 
 // columns renames, drops, adds and alters the columns of an existing table.
@@ -859,6 +915,13 @@ func (sync *synchronizer) constraints(ctx context.Context, models []tableModel) 
 
 	steps := []struct{ foreign, add bool }{{true, false}, {false, false}, {false, true}, {true, true}}
 	for _, step := range steps {
+		if step.foreign && step.add {
+			for _, model := range models {
+				if err := sync.indexes(ctx, model); err != nil {
+					return err
+				}
+			}
+		}
 		for _, change := range changes {
 			table := "ALTER TABLE " + change.model.sqlName(sync.names)
 			for _, constraint := range change.desired {
@@ -978,3 +1041,9 @@ func boolOrder(left, right bool) int {
 		return 1
 	}
 }
+
+// WithStrictTypes recreates enums when declared labels are removed or reordered.
+func WithStrictTypes() Option { return func(migrator *Migrator) { migrator.strictTypes = true } }
+
+// WithLockKey selects the advisory lock shared by cooperating migrators.
+func WithLockKey(key string) Option { return func(migrator *Migrator) { migrator.lockKey = key } }

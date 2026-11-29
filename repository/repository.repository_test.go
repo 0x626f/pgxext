@@ -11,6 +11,7 @@ import (
 // ---------------------------------------------------------------------------
 
 type simpleStruct struct {
+	NoIndexes
 	ID   int    `db:"id"`
 	Name string `db:"name"`
 	Age  int    `db:"age"`
@@ -82,6 +83,7 @@ func TestNewRepository_Name(t *testing.T) {
 // scopedEntity declares its schema and implements IEntity on the pointer
 // receiver.
 type scopedEntity struct {
+	NoIndexes
 	ID int `db:"id"`
 }
 
@@ -90,6 +92,7 @@ func (*scopedEntity) Schema() string { return "audit" }
 
 // invalidEntity has a table name that cannot be written unquoted.
 type invalidEntity struct {
+	NoIndexes
 	ID int `db:"id"`
 }
 

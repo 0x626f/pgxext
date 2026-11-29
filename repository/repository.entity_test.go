@@ -9,6 +9,7 @@ import (
 // account combines several entity properties, so it implements IEntityHook
 // with the helpers.
 type account struct {
+	NoIndexes
 	PrimaryKeyUUIDEntityProperty[account]
 	CreatedAtEntityProperty[account]
 	UpdatedAtEntityProperty[account]
@@ -36,6 +37,7 @@ func (entity account) OnDelete(query *DeleteQuery[account]) error {
 
 // counter embeds one entity property and inherits its hooks.
 type counter struct {
+	NoIndexes
 	PrimaryKeySequenceEntityProperty[counter]
 	Value int64 `db:"value"`
 }
@@ -46,6 +48,7 @@ func (counter) Schema() string { return "" }
 // pointerHooked implements its hooks on the pointer receiver, for use as
 // the pointer entity type *pointerHooked.
 type pointerHooked struct {
+	NoIndexes
 	Tenant string `db:"tenant"`
 }
 

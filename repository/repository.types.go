@@ -293,3 +293,47 @@ func (from fromClause) String() string {
 	}
 	return from.table + " AS " + from.alias
 }
+
+// IndexMethod is a PostgreSQL index access method. Its zero value uses btree.
+type IndexMethod string
+
+const (
+	BTree  IndexMethod = "btree"
+	Hash   IndexMethod = "hash"
+	GIN    IndexMethod = "gin"
+	GiST   IndexMethod = "gist"
+	BRIN   IndexMethod = "brin"
+	SPGiST IndexMethod = "spgist"
+)
+
+// NullsOrder controls the placement of null index keys. The zero value uses
+// the access method's default.
+type NullsOrder string
+
+const (
+	NullsFirst NullsOrder = "FIRST"
+	NullsLast  NullsOrder = "LAST"
+)
+
+// IndexKey declares exactly one column or trusted SQL expression.
+type IndexKey struct {
+	Column     string
+	Expression string
+	Descending bool
+	Nulls      NullsOrder
+	OpClass    string
+	Collation  string
+}
+
+// TableIndex declares a secondary index. Expressions, predicates and storage
+// parameters are trusted application SQL. An empty Name derives a stable name.
+type TableIndex struct {
+	Name             string
+	Keys             []IndexKey
+	Unique           bool
+	NullsNotDistinct bool
+	Method           IndexMethod
+	Include          []string
+	Where            string
+	With             map[string]string
+}
