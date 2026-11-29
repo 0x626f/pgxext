@@ -24,9 +24,7 @@ Read the doc comment of anything you call that this guide does not cover.
 | Scan arbitrary `pgx.Rows` into structs | `pgxext.CollectRows`, `pgxext.CollectOneRow` |
 | Inspect a PostgreSQL error | `pgxext.IsPostgresError` |
 
-Write plain SQL through `DataSource` only for what no package covers (indexes
-other than primary keys and unique constraints, triggers of your own, one-off
-reports). Do not wrap the repository in a second query builder.
+Write plain SQL through `DataSource` only for what no package covers (triggers of your own and one-off reports). Do not wrap the repository in a second query builder.
 
 ## 2. Connect once
 
@@ -47,15 +45,23 @@ defer ds.Close()
 - Every call that does I/O takes `ctx` first; pass the caller's context.
 - `ds.Probe(ctx)` is the health check. `ds.NewTransaction(ctx)` starts a
   transaction; the caller commits or rolls back.
+- `ds.Transact(ctx, func(tx pgx.Tx) error { ... }, opts...)` commits on nil,
+  rolls back on error/panic and retries serialization failures (40001) and
+  deadlocks (40P01). Default: three total attempts; configure with
+  `WithTransactionAttempts(n)` and `WithTransactionOptions(pgx.TxOptions{...})`.
+  Callbacks may run repeatedly; perform external side effects after success.
+- `pgxext.Lock(ctx, tx, key)` takes a transaction advisory lock using
+  `hashtextextended(key, 0)`.
 - Never log or put in errors the URL, password or a full DSN.
 
 ## 3. Entities
 
 An entity is a struct whose `db` tags name the columns, with `Table()` and
-`Schema()` **on the value receiver**:
+`Schema()` and `Indexes()` **on the value receiver**. Embed `NoIndexes` for none:
 
 ```go
 type Account struct {
+    repository.NoIndexes
     ID    int64  `db:"id"    migrate:"identity;pk"`
     Email string `db:"email" migrate:"unique"`
 }
@@ -123,6 +129,26 @@ Rules the type system does not enforce:
   `DoNothing()` or `DoUpdate(func(update *repository.ConflictUpdate) {
   update.SetExcluded("name") })`. A row skipped by `DoNothing` makes `One`
   return `ErrNotFound`.
+- **Expressions:** `OrderByExpression(expr, sort)` and `OrderBy` support
+  `ASCNullsFirst`, `ASCNullsLast`, `DESCNullsFirst`, `DESCNullsLast`.
+  `Select().Expressions().ColumnExpression("total", Raw("count(*)"))` selects
+  expressions alone; read aggregates with `Collect`/`CollectOne`.
+- **Conflict predicates:** `OnConflict(cols...).Where(Raw("active"))` infers a
+  partial unique index. `ConflictUpdate.Where` instead guards the update action.
+- **Returning expressions:** Insert/Update/Delete `.ReturningExpression(alias,
+  expr)` returns only expressions unless Returning columns are also listed.
+  Read them with Collect/CollectOne.
+- **Natural keys:** `Insert().Entities(rows...).Omit("id").UpsertOn(cols...).Keys(ctx,
+  tx...)` returns one entity per input, populated with migrate:pk fields, including
+  conflict rows skipped by an update guard. It owns a transaction when no tx is
+  passed. UpsertOn defaults to updating inserted non-key columns; set an explicit
+  DoUpdate to control assignments (especially created_at and updated_at).
+- **Large inserts:** Entities execution chunks statements above 65,535 binds,
+  atomically in the caller's tx or an owned transaction. Execute sums counts;
+  All and Collect concatenate returning rows. Build remains one statement.
+- **Batch:** `repository.Queue(batch, statement)` applies hooks and queues one
+  statement; read pgx BatchResults in order and close them. Use Execute for
+  oversized inserts, since Queue rejects statements above the bind limit.
 - **`Build()`** returns the SQL and arguments without running them, for a
   `pgx.Batch`; it applies entity hooks exactly as execution does.
 - An `Insert` with no entities and no `Set`, or an `Update` with no `Set`, is
@@ -159,6 +185,7 @@ and `updatedAt`:
 
 ```go
 type Account struct {
+    repository.NoIndexes
     repository.PrimaryKeyUUIDEntityProperty[Account]
     repository.CreatedAtEntityProperty[Account]
     repository.UpdatedAtEntityProperty[Account]
@@ -222,8 +249,8 @@ Pitfalls:
 
 ```go
 migrator := migration.NewMigrator(ds)
-plan, err := migrator.PlanUp(ctx, Account{}, Session{}) // review: plan.String()
-err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advisory lock
+plan, err := migrator.PlanUp(ctx, nil, Account{}, Session{}) // review: plan.String()
+err = migrator.Up(ctx, nil, Account{}, Session{}) // types commit before entities; advisory lock per phase
 ```
 
 - `migrate` tag options, separated by `;`: `type:<sql>`, `type:name[A,B]`
@@ -239,8 +266,13 @@ err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advi
 - Lossy type changes fail with `migration.ErrLossyChange` unless the column
   has `force`. Do not add `force` to get past the error without confirming the
   data loss is acceptable.
-- Pass every entity of a run together; order does not matter. A shared enum
-  recreated while a table outside the run uses it fails with `ErrEnumInUse`.
+- Pass every entity of a run together; order does not matter. Pass nil or declared
+  `[]migration.IType` before the entities to Up/Down/PlanUp/PlanDown. Types merge
+  labels in first-seen order and keep undeclared labels. Additive types commit
+  before the entity transaction; a failed entity phase keeps those additions.
+  `WithStrictTypes()` restores recreation and `ErrEnumInUse` for outside users.
+  Plans roll back all phases; execute them through the migrator to retain the
+  commit boundary needed by new enum labels.
 - Constraints over several columns (composite UNIQUE, composite FOREIGN KEY,
   a CHECK over several columns) are declared by implementing
   `migration.IEntityConstraints` on the entity's value receiver:
@@ -250,8 +282,30 @@ err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advi
   tables created by plain SQL with unnamed constraints synchronize unchanged.
 - **Never add a constraint with plain SQL**: the next `Up` drops every
   constraint the entity does not declare. Declare it on the entity.
-- Not managed: indexes other than PK/unique, triggers, functions, views. Use
-  `functional`, `notification` or plain SQL after `Up`.
+- Indexes are managed: implement `Indexes() []repository.TableIndex`. Build
+  descriptors with `migration.Index("column").Where("active").Build()` or
+  `UniqueIndex`; fluent builders end in `Build()` because descriptor fields share
+  their method names. Keys accept strings, `IndexKey` and `Key`/`Expression`.
+  Use `Key("created_at").Desc().NullsLast()`, `.Ops("jsonb_path_ops")` for GIN,
+  `.Using(migration.GIN)`, `.Include(...)`, `.NullsNotDistinct()`, `.Named(...)`
+  and `.With(key, value)`. SQL fragments are trusted static application SQL.
+  Up adopts matching unmarked indexes without rebuilding, tracks statement
+  digests in comments, replaces changed indexes and drops undeclared ones.
+  Move hand-written CREATE INDEX statements into Indexes before upgrading.
+- Types: `migration.Enum("schema.name", "A", "B")` implements `IType`. Several
+  declarations merge; inline `type:name[A,B]` merges too. Use `type:schema.name`
+  on columns. Missing undeclared names fail with `ErrUndeclaredType`. Down drops
+  unused declared types after tables. Move deployment enum labels into ITypes.
+- Partitioning: optional `IEntityPartitioning.Partitioning() Partitioning`, with
+  `Method: migration.Hash`, `Keys: []string{"id"}`, `Partitions: 16`, creates a
+  parent and `_p00`… children. Parent indexes propagate. Changing method, keys
+  or hash modulus fails with `ErrPartitionChange`. Range/List parents leave
+  partition bounds application managed.
+- `migration.Place(entity, schema)` matches `repository.WithSchema(schema)` for
+  queries. Place preserves indexes, constraints and partitioning.
+- `migration.WithLockKey(key)` selects the migration transaction advisory lock.
+- Not managed: triggers, functions, views. Use `functional`, `notification` or
+  plain SQL after Up.
 - `migration.WithSQLFile(path)` writes the SQL of each run to a file.
 
 ## 7. Notification, functional, timescaledb
@@ -277,7 +331,8 @@ err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advi
 - Compare with `errors.Is`: `repository.ErrNotFound`, `ErrMultipleRows`,
   `ErrNilDataSource`, `ErrNilTransaction`, `ErrMultipleTransactions`,
   `ErrInvalidExpression`, `ErrInvalidAddress`; `migration.ErrLossyChange`,
-  `ErrEnumInUse`, `ErrInvalidEntity`, `ErrInvalidTag`, `ErrUnsupportedType`.
+  `ErrEnumInUse`, `ErrUndeclaredType`, `ErrPartitionChange`, `ErrInvalidEntity`,
+  `ErrInvalidTag`, `ErrUnsupportedType`.
   Never match error text.
 - Translate database errors at your repository boundary:
   `if pgErr, ok := pgxext.IsPostgresError(err); ok && pgErr.Code == "23505" { … }`
@@ -293,6 +348,10 @@ err = migrator.Up(ctx, Account{}, Session{})            // one transaction, advi
   RETURNING, migrations), gated by an environment variable such as
   `TEST_DATABASE_URL`, skipping when it is unset. Run each test inside a
   transaction you roll back, or in a schema of its own.
+- `pgxtest.Database(t, url)` creates a random isolated database, connects and
+  registers pool close plus DROP DATABASE WITH (FORCE). Empty URL skips the
+  test; the PostgreSQL role needs CREATEDB. Use the existing TEST_DATABASE_URL
+  harness, then assert PlanUp is empty after every successful Up.
 - Do not mock `DataSource` to assert SQL strings: assert `Build()` instead.
 
 ## 10. Checklist before finishing

@@ -71,6 +71,7 @@ entity without columns creates an empty table.
 
 ```go
 type Account struct {
+    repository.NoIndexes
     ID        int64     `db:"id"         migrate:"identity;pk"`
     Login     string    `db:"login"      migrate:"unique;was:email"`
     Status    string    `db:"status"     migrate:"type:status[ACTIVE,INACTIVE,BLOCKED];default:'ACTIVE'"`
@@ -83,6 +84,7 @@ func (Account) Table() string  { return "accounts" }
 func (Account) Schema() string { return "billing" }
 
 type Session struct {
+    repository.NoIndexes
     ID        string `db:"id"         migrate:"type:uuid;pk;default:gen_random_uuid()"`
     AccountID int64  `db:"account_id" migrate:"references:billing.accounts(id);on_delete:cascade"`
 }
@@ -91,9 +93,9 @@ func (Session) Table() string  { return "sessions" }
 func (Session) Schema() string { return "billing" }
 
 migrator := migration.NewMigrator(ds, migration.WithSQLFile("migration.sql"))
-err := migrator.Up(ctx, Session{}, Account{})   // create or alter until the tables match
-plan, err := migrator.PlanUp(ctx, Account{})     // the same SQL, rolled back: plan.WriteFile(path)
-err = migrator.Down(ctx, Session{}, Account{})   // drop the tables and their unused enum types
+err := migrator.Up(ctx, nil, Session{}, Account{})   // create or alter until the tables match
+plan, err := migrator.PlanUp(ctx, nil, Account{})     // the same SQL, rolled back: plan.WriteFile(path)
+err = migrator.Down(ctx, nil, Session{}, Account{})   // drop the tables and their unused enum types
 ```
 
 `migrate` options are separated by `;`: `type:<sql type>`,
@@ -145,16 +147,17 @@ change rewrites the table under an `ACCESS EXCLUSIVE` lock, and connections
 that prepared statements on the table must reconnect (`cached plan must not
 change result type`).
 
-`Up` runs in one transaction under an advisory lock. It creates missing
-schemas, enum types and tables, then renames, drops, adds and alters columns
-(type, default, nullability, identity) and replaces constraints until the
-catalog matches the entities. PostgreSQL normalizes the desired definitions
-through a temporary table, so an unchanged entity plans nothing. Enum labels
-are appended in place; removing or reordering labels, or using a new label in
-the same run (in a default, a check or a column converted to the type),
-recreates the type and converts every column of the run that uses it, arrays
-and `type:`-declared columns included. A table outside the run that uses the
-type makes `Up` fail with `ErrEnumInUse` before anything changes. Before any column
+`Up(ctx, types, entities...)` commits additive enum changes first, then
+synchronizes entities in a second transaction. Each phase takes the migration
+advisory lock (`WithLockKey(key)` changes its key). A failed entity phase keeps
+committed type additions. The entity phase creates schemas and tables, renames,
+drops, adds and alters columns, and synchronizes constraints and indexes.
+PostgreSQL normalizes definitions through temporary probes, so an unchanged
+entity plans nothing. `PlanUp` and `PlanDown` roll everything back, including
+types; plans list type statements before entity statements. Execute a plan
+through the migrator to preserve the commit between phases.
+
+Before any column
 changes, `Up` drops the constraints in the way across every table, foreign keys
 first: those no longer declared, those whose definition changes, those on a
 column whose type changes and the foreign keys that depend on a released key.
@@ -176,22 +179,105 @@ their data; review `PlanUp` before running it against data you keep. A new
 `NOT NULL` column (a non-pointer field) needs a `default` when the table has
 rows. `Down` drops the foreign keys between its entities first, so they can be
 passed in any order; a foreign key from a table outside the run makes it fail.
-Indexes
-other than the primary key and unique constraints, triggers, functions and
-views are not managed: create them with the `functional` package or plain SQL.
-A constraint added by plain SQL is dropped by the next `Up`; declare it on the
-entity instead.
+Triggers, functions and views are application managed through `functional` or
+plain SQL. Constraints and indexes added by plain SQL are dropped by the next
+`Up` unless the entity declares them.
+
+### Entity indexes
+
+Every entity implements `Indexes() []repository.TableIndex`, usually by embedding
+`repository.NoIndexes` when it has none. Index declarations live beside the entity:
+
+```go
+func (Account) Indexes() []repository.TableIndex {
+    return []repository.TableIndex{
+        migration.UniqueIndex("login").Where("status = 'ACTIVE'").Build(),
+        migration.Index(migration.Key("created_at").Desc().NullsLast()).
+            Include("login").With("fillfactor", "80").Build(),
+        migration.Index(migration.Expression("lower(login)")).Named("accounts_login_lower_idx").Build(),
+    }
+}
+```
+
+`Index` and `UniqueIndex` accept column strings, `IndexKey` values and keys made
+with `Key` or `Expression`. `Key` supports `Desc`, `NullsFirst`, `NullsLast`,
+`Ops(opclass)` and `Collate(name)`. Index builders support `Using(method)`,
+`Where`, `Include`, `NullsNotDistinct`, `Named` and `With`; `Build()` produces a
+`repository.TableIndex`. This final call keeps fluent method names separate
+from descriptor fields such as `Where` and `Include`. Methods are btree (default),
+hash, GIN, GiST, BRIN and SPGiST (`migration.BTree`, `Hash`, `GIN`, `GiST`,
+`BRIN`, `SPGiST`). Expressions, predicates and storage parameters are trusted SQL.
+
+Names derive as `<table>_<keys>_idx` (`_key` for unique indexes); expression keys
+use a stable expression hash. Derived index and constraint names over 63 bytes
+receive a stable hash suffix. Explicit index names must fit in 63 bytes.
+`Up` manages indexes on the parent of a partitioned table, excludes indexes
+owned by primary, unique or exclusion constraints, and drops undeclared indexes.
+It records a statement digest in each index comment. Matching digests keep the
+index; unmarked indexes with matching PostgreSQL definitions are adopted without
+rebuilding. Changed definitions are replaced. Index creation is transactional,
+without `CONCURRENTLY`.
+
+### Declared enum types
+
+```go
+types := []migration.IType{
+    migration.Enum("billing.status", "ACTIVE", "INACTIVE"),
+    migration.Enum("billing.status", "BLOCKED"),
+}
+err := migrator.Up(ctx, types, Account{}, Session{})
+plan, err := migrator.PlanUp(ctx, types, Account{}, Session{})
+err = migrator.Down(ctx, types, Session{}, Account{})
+```
+
+A column's `migrate:"type:billing.status"` refers to that type. Missing names
+return `migration.ErrUndeclaredType`; existing PostgreSQL types are accepted.
+Inline `type:status[A,B]` remains an implicit declaration in the entity's schema.
+Declarations merge labels in first-seen order. Missing labels are placed after
+the preceding declared label (a missing first label precedes the first existing
+declared label); existing labels keep their relative order. Undeclared labels
+remain, since stored rows may use them. The type transaction commits before
+columns, defaults and checks use new labels, avoiding SQLSTATE 55P04.
+
+`migration.WithStrictTypes()` restores enum recreation when labels are removed
+or reordered, converting columns through text and returning `ErrEnumInUse` when
+a table outside the run uses the type. Strict recreation and entities share a
+transaction. `Down` drops declared and inline types only after tables are gone
+and no column uses them. Schemas remain.
+
+### Partitions and schema placement
+
+```go
+func (Event) Partitioning() migration.Partitioning {
+    return migration.Partitioning{
+        Method: migration.Hash, Keys: []string{"id"}, Partitions: 16,
+    }
+}
+
+err := migrator.Up(ctx, nil, migration.Place(Event{}, "tenant_a"))
+events := repository.NewRepository[Event](ds, repository.WithSchema("tenant_a"))
+```
+
+`IEntityPartitioning` is optional. Hash parents receive `<table>_p00`, `_p01`, …;
+columns, constraints and indexes synchronize on the parent. Unique and primary
+keys must include the partition keys, as PostgreSQL requires. Changing the
+method, keys or hash modulus returns `migration.ErrPartitionChange`. Range and
+list parents can be declared, with bounds managed by the application.
+`Place(entity, schema)` retains the entity's columns, constraints, indexes and
+partitioning while overriding its migration schema.
 
 ### Repository
 
 A repository works on an entity: a struct with `db` struct tags (pgx
 `RowToAddrOfStructByName` convention) that implements `repository.IEntity`,
-whose `Schema` and `Table` address its table. Implement both on the value
+whose `Schema` and `Table` address its table and `Indexes` declares its secondary
+indexes. Implement them on the value
 receiver; an empty `Schema` leaves the table unqualified. An entity may also
 implement `repository.IEntityHook[T]` to change every statement on its table.
 
 ```go
 type User struct {
+    repository.NoIndexes
     ID    int    `db:"id"`
     Name  string `db:"name"`
     Email string `db:"email"`
@@ -245,6 +331,7 @@ rules:
 
 ```go
 type Account struct {
+    repository.NoIndexes
     repository.PrimaryKeyUUIDEntityProperty[Account]
     repository.CreatedAtEntityProperty[Account]
     repository.UpdatedAtEntityProperty[Account]
@@ -330,6 +417,7 @@ n, err := repo.Delete().
 
 ```go
 type UserOrder struct {
+    repository.NoIndexes
     UserID  int    `db:"id"`
     Name    string `db:"name"`
     OrderID int    `db:"order_id"`
@@ -569,6 +657,77 @@ if pgErr, ok := pgxext.IsPostgresError(err); ok {
 }
 ```
 
+### Expressions, natural-key writes and batches
+
+```go
+// Select only aggregates into a separate result type.
+query := users.Select().Expressions().
+    ColumnExpression("total", repository.Raw("count(*)"))
+result, err := repository.CollectOne[Total](ctx, query)
+
+rows, err := users.Select().
+    OrderByExpression(repository.Raw("lower(name)"), repository.ASCNullsLast).
+    OrderBy("id", repository.DESCNullsFirst).Execute(ctx)
+
+// Infer a partial unique index; the target predicate is trusted SQL.
+insert := users.Insert().Entity(&user).OnConflict("email").
+    Where(repository.Raw("active")).DoUpdate(func(update *repository.ConflictUpdate) {
+        update.SetExcluded("name")
+    }).ReturningExpression("label", repository.Raw("name || ?", "!"))
+label, err := repository.CollectOne[Label](ctx, insert)
+
+// Keys returns entities populated with their migrate:pk columns, in input order.
+keys, err := users.Insert().Entities(records...).Omit("id").
+    UpsertOn("email").Keys(ctx)
+
+batch := &pgx.Batch{}
+_, err = repository.Queue(batch, users.Update().Set("name", "Ada").Where("id", repository.Equals, 1))
+results, err := ds.SendBatch(ctx, batch)
+tag, err := results.Exec() // read each queued statement in order
+err = results.Close()
+```
+
+`ASCNullsFirst`, `ASCNullsLast`, `DESCNullsFirst`, `DESCNullsLast` work with both
+ordering methods. `ReturningExpression` is available on inserts, updates and
+deletes; expressions alone return only their aliases, while `Returning(cols...)`
+adds ordinary columns. Use `Collect`/`CollectOne` for those projections.
+
+`UpsertOn` updates inserted non-key columns from `EXCLUDED` unless `DoNothing` or
+`DoUpdate` overrides its action. `Keys(ctx, tx...)` reads every row back by the
+conflict columns in the same transaction, including rows skipped by a
+`DoUpdate` guard. It returns primary-key fields without changing input entities.
+
+`Entities(...)` execution automatically chunks inserts over PostgreSQL's 65,535
+bind parameter limit. `Execute` sums row counts; `All` and `Collect` concatenate
+returning rows. Chunks run in the caller's transaction or one opened and committed
+by the builder. A failed chunk rolls back the owned transaction. `Build` still
+produces one statement; `Queue` adds one built statement and rejects oversized
+statements. Read batch results through pgx's `Exec`, `Query` or `QueryRow`.
+
+### Transactions and isolated test databases
+
+```go
+err := ds.Transact(ctx, func(tx pgx.Tx) error {
+    if err := pgxext.Lock(ctx, tx, "billing:reconcile"); err != nil {
+        return err
+    }
+    _, err := accounts.Update().Set("balance", 0).Where("id", repository.Equals, id).Execute(ctx, tx)
+    return err
+}, pgxext.WithTransactionAttempts(5),
+    pgxext.WithTransactionOptions(pgx.TxOptions{IsoLevel: pgx.Serializable}))
+
+// In an integration test; an empty URL skips the test.
+ds := pgxtest.Database(t, os.Getenv("TEST_DATABASE_URL"))
+err := migration.NewMigrator(ds).Up(t.Context(), nil, Account{})
+```
+
+`Transact` commits on nil and rolls back on errors or panics. Serialization
+failures (40001) and deadlocks (40P01), including commit failures, retry the entire
+callback, with three total attempts by default. Defer external side effects
+until it succeeds. `Lock` uses `pg_advisory_xact_lock(hashtextextended(key, 0))`.
+`pgxtest.Database` needs CREATEDB privileges, connects to a random database and
+registers cleanup that closes the pool and drops the database with `FORCE`.
+
 ## Package Layout
 
 ```text
@@ -583,6 +742,9 @@ github.com/0x626f/pgxext
 │   ├── migration.catalog.go  # catalog reads: columns, constraints, enums
 │   ├── migration.constraint.go  # IEntityConstraints, Constraint, Unique, ForeignKey, Check
 │   ├── migration.conversion.go  # lossy type change classification
+│   ├── migration.enum.go  # IType, Enum, merging and type phases
+│   ├── migration.index.go  # index builders, digests and adoption
+│   ├── migration.partition.go  # Partitioning, Place, parent and partition creation
 │   ├── migration.inference.go  # Go type → SQL type and nullability
 │   ├── migration.migrator.go  # Migrator, NewMigrator, WithSQLFile, Up, Down, PlanUp, PlanDown
 │   ├── migration.model.go  # entity → table model, constraint naming
@@ -595,7 +757,11 @@ github.com/0x626f/pgxext
 │   ├── notification.identifier.go  # identifier quoting and literals
 │   ├── notification.trigger.go  # Notification, NewNotification
 │   └── notification.types.go  # Operation, PayloadProperty, Payload, Event
+├── pgxtest/
+│   └── pgxtest.database.go  # isolated integration databases and cleanup
 ├── repository/
+│   ├── repository.batch.go  # Queue, chunked insert transactions
+│   ├── repository.upsert.go  # natural-key upserts and key readback
 │   ├── repository.conditions.go  # Conditions, WHERE groups and rendering
 │   ├── repository.conflict.go  # ConflictUpdate, ON CONFLICT rendering
 │   ├── repository.entity.go  # IEntity, IEntityHook, entity properties, QualifiedName, ValidateAddress, WithSchema
@@ -604,7 +770,7 @@ github.com/0x626f/pgxext
 │   ├── repository.hook.go  # OnSelect, OnInsert, OnUpdate, OnDelete, hook application on query copies
 │   ├── repository.query.go  # SelectQuery, InsertQuery, UpdateQuery, DeleteQuery
 │   ├── repository.repository.go  # Property, Repository, NewRepository
-│   └── repository.types.go  # Operator, JoinType, SortOption, WhereClause, errors, …
+│   └── repository.types.go  # operators, sorting, index descriptors, errors, …
 ├── timescaledb/
 │   ├── timescaledb.bucket.go  # time_bucket rendering
 │   ├── timescaledb.columnstore.go  # ColumnStoreOrder, ColumnstoreAscending, ColumnstoreDescending, ColumnstoreSettings, …
@@ -624,6 +790,7 @@ github.com/0x626f/pgxext
 │   └── timescaledb.types.go  # Relation, Column, Alias, TrustedExpression, …
 ├── pgxext.config.go  # Config, NewConfig
 ├── pgxext.datasource.go  # DataSource, NewDataSource
+├── pgxext.transaction.go  # Transact, retry options, Lock
 ├── pgxext.errors.go  # IsPostgresError
 └── pgxext.rows.go  # CollectOneRow, CollectRows
 ```

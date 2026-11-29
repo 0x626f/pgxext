@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.7.0 (2026-11-29)
+
+### Added
+
+- Entity secondary indexes with column and expression keys, ordering and null
+  placement, opclasses, collations, access methods, partial predicates, INCLUDE,
+  NULLS NOT DISTINCT, storage parameters and stable names. The migrator records
+  digests, adopts matching handmade indexes without rebuilding, replaces changed
+  indexes and removes undeclared indexes. Index builders end in `Build()` to
+  produce a `repository.TableIndex` while preserving its named fields.
+- `migration.IType` and `Enum` declarations, merged in first-seen order. Additive
+  changes commit before entities can use new labels; undeclared labels remain.
+  `WithStrictTypes` restores recreation and `ErrEnumInUse` protection.
+- Hash-partitioned parents and child creation through `IEntityPartitioning`,
+  `ErrPartitionChange`, schema placement with `Place`, and `WithLockKey`.
+- Expression ordering, all four explicit null ordering options, expression-only
+  select projections, partial ON CONFLICT targets, and returning expressions on
+  inserts, updates and deletes.
+- Natural-key `UpsertOn(...).Keys(ctx, tx...)`, including key readback for rows
+  skipped by update guards. Keys returns entities populated with primary-key
+  fields, in input order.
+- Atomic automatic insert chunking above PostgreSQL's 65,535 bind limit, summed
+  affected counts and collected returning rows. `repository.Queue` builds and
+  queues statements for pgx batches.
+- `DataSource.Transact` with bounded configurable serialization/deadlock retries,
+  transaction options and `pgxext.Lock` for transaction advisory locks.
+- `pgxtest.Database` for isolated integration databases and automatic cleanup.
+
+### Breaking
+
+- `repository.IEntity` requires `Indexes() []repository.TableIndex`.
+- `Up`, `Down`, `PlanUp` and `PlanDown` require `types []migration.IType` between
+  context and entities.
+- Migrations manage secondary indexes and drop indexes entities do not declare.
+  Default enum synchronization retains undeclared labels instead of recreating
+  the type. Additive types and entities commit in separate transactions; type
+  additions survive an entity-phase error.
+- Derived constraint names exceeding 63 bytes now include a stable hash suffix.
+
+### Migration
+
+- Embed `repository.NoIndexes` in entities without secondary indexes, or implement
+  `Indexes()` on the value receiver.
+- Pass `nil` or declared types to every `Up`/`Down`/`PlanUp`/`PlanDown` call:
+  `migrator.Up(ctx, nil, Entity{})`.
+- Move hand-written CREATE INDEX SQL into `Indexes()` before running the new
+  migrator. Matching indexes with the declared names are adopted without rebuilds.
+  Use `.Named(existingName).Build()` where existing names differ from derived ones.
+- Move deployment enum labels into `[]migration.IType` using `migration.Enum` and
+  reference them with `migrate:"type:schema.name"`. Inline declarations still work.
+  Choose `WithStrictTypes()` when removing/reordering labels is required.
+- Review plans for long derived constraint names; the new stable hash naming can
+  replace constraints whose old truncated names collide.
+
 ## v0.6.1 (2026-11-29)
 
 ### Changed
