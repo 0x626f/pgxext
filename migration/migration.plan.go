@@ -35,6 +35,7 @@ func (plan *Plan) String() string {
 
 // WriteFile writes the plan's SQL script to path, replacing the file.
 func (plan *Plan) WriteFile(path string) error {
+	// #nosec G306 -- a migration script holds DDL, not secrets, and is meant to be shared.
 	return os.WriteFile(path, []byte(plan.String()), 0o644)
 }
 

@@ -303,7 +303,7 @@ func TestWithSSLMode(t *testing.T) {
 		mode                 string
 		wantNilTLS           bool
 		wantInsecureSkip     bool
-		wantVerifyPeerNotNil bool
+		wantVerifyConnection bool
 	}{
 		{"disable", true, false, false},
 		{"require", false, true, false},
@@ -330,19 +330,19 @@ func TestWithSSLMode(t *testing.T) {
 				t.Errorf("mode %q: InsecureSkipVerify = %v, want %v",
 					tc.mode, tlsCfg.InsecureSkipVerify, tc.wantInsecureSkip)
 			}
-			if tc.wantVerifyPeerNotNil && tlsCfg.VerifyPeerCertificate == nil {
-				t.Errorf("mode %q: expected VerifyPeerCertificate to be set", tc.mode)
+			if tc.wantVerifyConnection && tlsCfg.VerifyConnection == nil {
+				t.Errorf("mode %q: expected VerifyConnection to be set", tc.mode)
 			}
-			if !tc.wantVerifyPeerNotNil && tlsCfg.VerifyPeerCertificate != nil {
-				t.Errorf("mode %q: expected VerifyPeerCertificate to be nil", tc.mode)
+			if !tc.wantVerifyConnection && tlsCfg.VerifyConnection != nil {
+				t.Errorf("mode %q: expected VerifyConnection to be nil", tc.mode)
 			}
 		})
 	}
 }
 
-// TestWithSSLModeVerifyCA_PeerCertificateCallback tests that the verify-ca
-// callback accepts a cert signed by the configured CA and rejects an untrusted one.
-func TestWithSSLModeVerifyCA_PeerCertificateCallback(t *testing.T) {
+// TestWithSSLModeVerifyCAVerifiesConnection tests that the verify-ca
+// connection callback accepts a cert signed by the configured CA and rejects an untrusted one.
+func TestWithSSLModeVerifyCAVerifiesConnection(t *testing.T) {
 	caPEM, _, caCert, caKey := generateCA(t)
 	trustedServerDER := generateServerCert(t, caCert, caKey)
 
@@ -359,23 +359,31 @@ func TestWithSSLModeVerifyCA_PeerCertificateCallback(t *testing.T) {
 		t.Fatalf("WithSSLRootCert: %v", err)
 	}
 
-	cb := cfg.ConnConfig.TLSConfig.VerifyPeerCertificate
+	verify := cfg.ConnConfig.TLSConfig.VerifyConnection
+	state := func(t *testing.T, der []byte) tls.ConnectionState {
+		t.Helper()
+		certificate, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("ParseCertificate: %v", err)
+		}
+		return tls.ConnectionState{PeerCertificates: []*x509.Certificate{certificate}}
+	}
 
 	t.Run("trusted cert", func(t *testing.T) {
-		if err := cb([][]byte{trustedServerDER}, nil); err != nil {
+		if err := verify(state(t, trustedServerDER)); err != nil {
 			t.Errorf("expected nil error for trusted cert, got: %v", err)
 		}
 	})
 
 	t.Run("untrusted cert", func(t *testing.T) {
-		if err := cb([][]byte{untrustedServerDER}, nil); err == nil {
+		if err := verify(state(t, untrustedServerDER)); err == nil {
 			t.Error("expected error for untrusted cert, got nil")
 		}
 	})
 
-	t.Run("malformed cert", func(t *testing.T) {
-		if err := cb([][]byte{[]byte("not a cert")}, nil); err == nil {
-			t.Error("expected error for malformed cert, got nil")
+	t.Run("no cert", func(t *testing.T) {
+		if err := verify(tls.ConnectionState{}); err == nil {
+			t.Error("expected error without a peer certificate, got nil")
 		}
 	})
 }
@@ -383,23 +391,23 @@ func TestWithSSLModeVerifyCA_PeerCertificateCallback(t *testing.T) {
 func TestWithSSLMode_ClearsVerifyCACallbackWhenModeChanges(t *testing.T) {
 	cfg := newCfg()
 	cfg.WithSSLMode("verify-ca")
-	if cfg.ConnConfig.TLSConfig.VerifyPeerCertificate == nil {
-		t.Fatal("verify-ca did not install VerifyPeerCertificate")
+	if cfg.ConnConfig.TLSConfig.VerifyConnection == nil {
+		t.Fatal("verify-ca did not install VerifyConnection")
 	}
 
 	cfg.WithSSLMode("require")
-	if cfg.ConnConfig.TLSConfig.VerifyPeerCertificate != nil {
-		t.Fatal("require should clear VerifyPeerCertificate")
+	if cfg.ConnConfig.TLSConfig.VerifyConnection != nil {
+		t.Fatal("require should clear VerifyConnection")
 	}
 
 	cfg.WithSSLMode("verify-ca")
-	if cfg.ConnConfig.TLSConfig.VerifyPeerCertificate == nil {
-		t.Fatal("verify-ca did not reinstall VerifyPeerCertificate")
+	if cfg.ConnConfig.TLSConfig.VerifyConnection == nil {
+		t.Fatal("verify-ca did not reinstall VerifyConnection")
 	}
 
 	cfg.WithSSLMode("verify-full")
-	if cfg.ConnConfig.TLSConfig.VerifyPeerCertificate != nil {
-		t.Fatal("verify-full should clear VerifyPeerCertificate")
+	if cfg.ConnConfig.TLSConfig.VerifyConnection != nil {
+		t.Fatal("verify-full should clear VerifyConnection")
 	}
 }
 

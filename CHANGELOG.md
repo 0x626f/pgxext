@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `sslmode=verify-ca` verifies the server chain in `tls.Config.VerifyConnection`
+  instead of `VerifyPeerCertificate`, so a resumed TLS session cannot skip the
+  check.
+
 ## v0.7.0 (2026-11-29)
 
 ### Added

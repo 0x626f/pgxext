@@ -4,6 +4,8 @@
 !/.codex/skills/
 !/.codex/skills/design-backend-module/
 !/.codex/skills/design-backend-module/**
+!/.github/
+!/.github/**
 
 # Environment files
 .env

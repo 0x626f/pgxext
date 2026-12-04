@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -192,29 +193,29 @@ func (config *Config) WithSSLMode(mode string) *Config {
 		config.ConnConfig.TLSConfig = nil
 	case "require":
 		config.ensureTLSConfig()
-		config.ConnConfig.TLSConfig.InsecureSkipVerify = true //nolint:gosec // intentional for sslmode=require
-		config.ConnConfig.TLSConfig.VerifyPeerCertificate = nil
+		// #nosec G402 -- sslmode=require encrypts without verifying the server, as libpq does.
+		config.ConnConfig.TLSConfig.InsecureSkipVerify = true
+		config.ConnConfig.TLSConfig.VerifyConnection = nil
 	case "verify-ca":
 		config.ensureTLSConfig()
-		tlsCfg := config.ConnConfig.TLSConfig
-		// Skip the built-in hostname check but still verify the certificate chain.
-		tlsCfg.InsecureSkipVerify = true //nolint:gosec
-		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			certs := make([]*x509.Certificate, len(rawCerts))
-			for i, raw := range rawCerts {
-				var err error
-				if certs[i], err = x509.ParseCertificate(raw); err != nil {
-					return fmt.Errorf("pgxext: parse server cert: %w", err)
-				}
+		tlsConfig := config.ConnConfig.TLSConfig
+		// Skip the built-in hostname check but still verify the certificate
+		// chain. VerifyConnection, unlike VerifyPeerCertificate, also runs on
+		// resumed sessions, so resumption cannot bypass the chain check.
+		// #nosec G402 -- VerifyConnection verifies the chain against RootCAs.
+		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return errors.New("pgxext: verify server cert chain: no certificate")
 			}
-			opts := x509.VerifyOptions{
-				Roots:         tlsCfg.RootCAs,
+			options := x509.VerifyOptions{
+				Roots:         tlsConfig.RootCAs,
 				Intermediates: x509.NewCertPool(),
 			}
-			for _, c := range certs[1:] {
-				opts.Intermediates.AddCert(c)
+			for _, intermediate := range state.PeerCertificates[1:] {
+				options.Intermediates.AddCert(intermediate)
 			}
-			if _, err := certs[0].Verify(opts); err != nil {
+			if _, err := state.PeerCertificates[0].Verify(options); err != nil {
 				return fmt.Errorf("pgxext: verify server cert chain: %w", err)
 			}
 			return nil
@@ -222,14 +223,14 @@ func (config *Config) WithSSLMode(mode string) *Config {
 	default: // "verify-full" and any unrecognised value
 		config.ensureTLSConfig()
 		config.ConnConfig.TLSConfig.InsecureSkipVerify = false
-		config.ConnConfig.TLSConfig.VerifyPeerCertificate = nil
+		config.ConnConfig.TLSConfig.VerifyConnection = nil
 	}
 	return config
 }
 
 // WithSSLRootCert loads a root certificate.
 func (config *Config) WithSSLRootCert(rootCertFile string) (*Config, error) {
-	data, err := os.ReadFile(rootCertFile)
+	data, err := os.ReadFile(rootCertFile) // #nosec G304 -- the caller names its own certificate file.
 	if err != nil {
 		return nil, fmt.Errorf("pgxext: read root cert: %w", err)
 	}
@@ -244,11 +245,11 @@ func (config *Config) WithSSLRootCert(rootCertFile string) (*Config, error) {
 
 // WithSSLClientCert loads a client certificate.
 func (config *Config) WithSSLClientCert(certFile, keyFile, password string) (*Config, error) {
-	certPEM, err := os.ReadFile(certFile)
+	certPEM, err := os.ReadFile(certFile) // #nosec G304 -- the caller names its own certificate file.
 	if err != nil {
 		return nil, fmt.Errorf("pgxext: read cert file: %w", err)
 	}
-	keyPEM, err := os.ReadFile(keyFile)
+	keyPEM, err := os.ReadFile(keyFile) // #nosec G304 -- the caller names its own key file.
 	if err != nil {
 		return nil, fmt.Errorf("pgxext: read key file: %w", err)
 	}

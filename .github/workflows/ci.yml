@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, vet, vulnerabilities, security analysis and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The newest patch of the go.mod minor, so govulncheck never reports a
+      # standard-library vulnerability that a release already fixes. go.mod keeps
+      # the minimum version consumers need.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - name: Modernizers leave nothing to apply
+        run: test -z "$(go fix -omitzero=false -diff ./...)"
+      - name: Formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      # Findings that are false positives carry an inline `#nosec Gxxx -- reason`.
+      - name: Security analysis
+        run: go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet ./...
+      - name: Unit tests with the race detector
+        run: go test -count=1 -race ./...
+
+
+  integration:
+    name: Integration matrix (PostgreSQL × TimescaleDB)
+    runs-on: ubuntu-24.04
+    needs: check
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - name: Install just
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y just
+      - name: Container-backed tests across the supported versions
+        env:
+          PGXEXT_RACE: "1"
+          PGXEXT_COVERAGE_DIR: ${{ runner.temp }}/coverage
+        run: just test-integration
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: integration-coverage
+          path: ${{ runner.temp }}/coverage/*.coverprofile
+          if-no-files-found: ignore
+          retention-days: 14
